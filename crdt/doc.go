@@ -136,7 +136,8 @@
 // payloads (counter deltas, set/list/text ops, document path writes, and
 // full-state carriers via ChangeRecord.State). Long-lived states GC their
 // tombstones with the horizon-based Compact methods ([State.Compact],
-// [RGAListState.Compact], [ORSetState.Compact], [TextState.Compact]).
+// [RGAListState.Compact], [ORSetState.Compact], [TextState.Compact],
+// [DocumentCRDTState.Compact]).
 //
 // # Architecture
 //

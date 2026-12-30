@@ -152,10 +152,32 @@ bool _tagRemoved(Map<String, bool> removed, String elem, OrSetTag t) =>
       : (state: TextState(frags), dropped: dropped);
 }
 
-/// Compacts every compactable field of [doc]: lists, sets and text.
+/// Drops the records of path deletes older than [before]. By then
+/// every replica and every stored copy must have applied them: an older edit
+/// that is still around comes back once the record is gone. Port of Go
+/// `DocumentCRDTState.Compact`.
+({DocumentCrdtState state, int dropped}) compactDocumentState(
+  DocumentCrdtState s,
+  HLC before,
+) {
+  final kept = {
+    for (final e in s.deleted.entries)
+      if (!before.isAfter(e.value)) e.key: e.value,
+  };
+  final dropped = s.deleted.length - kept.length;
+  return dropped == 0
+      ? (state: s, dropped: 0)
+      : (
+          state: DocumentCrdtState(s.fields, s.resetHlc, kept),
+          dropped: dropped,
+        );
+}
+
+/// Compacts every compactable field of [doc]: lists, sets, text and the path
+/// deletes of documents.
 ///
-/// Port of Go `State.Compact`. It does not recurse into a nested `docState`,
-/// exactly as Go does. A zero [before] is a no-op, and an untouched field keeps
+/// Port of Go `State.Compact`. It does not recurse into the fields of a nested
+/// `docState`, exactly as Go does. A zero [before] is a no-op, and an untouched field keeps
 /// its identity.
 ({DocumentState doc, int dropped}) compactDocument(
   DocumentState doc,
@@ -183,6 +205,10 @@ bool _tagRemoved(Map<String, bool> removed, String elem, OrSetTag t) =>
         final r = compactTextState(fs.textState!, before);
         dropped += r.dropped;
         fields[e.key] = r.dropped == 0 ? fs : fs.copyWith(textState: r.state);
+      case CrdtType.document when fs.docState != null:
+        final r = compactDocumentState(fs.docState!, before);
+        dropped += r.dropped;
+        fields[e.key] = r.dropped == 0 ? fs : fs.copyWith(docState: r.state);
       default:
         fields[e.key] = fs;
     }

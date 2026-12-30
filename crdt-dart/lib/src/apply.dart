@@ -53,12 +53,12 @@ FieldState _merge(FieldState? local, FieldState remote) {
 /// [local] is `null` for the first change to a field. The result may share
 /// untouched substructure with [local] and [c].
 ///
-/// Two kinds of change depend on delivery order, as they do in Go. A legacy
+/// One kind of change depends on delivery order, as it does in Go. A legacy
 /// set remove (no tags on the wire) removes only the tags [local] already
 /// holds that are older than the remove, so an add delivered after it
-/// survives and one delivered before it does not. A document path delete has
-/// no memory: it removes what is stored at that moment, so a write delivered
-/// after it brings the path back and one delivered before it is removed. A
+/// survives and one delivered before it does not. A document path delete is
+/// recorded in the state, so it takes the path and everything under it that is
+/// older than the delete, whenever those writes arrive. A
 /// text field's `value` is set only when the last change was a state carrier,
 /// so read text through its `textState`, as `resolveFieldValue` does.
 ///
@@ -205,10 +205,6 @@ FieldState _setOpState(FieldState? local, ChangeRecord c, SetOperation op) {
 /// The one-op remote RGA state for a list change. Port of Go `listOpState`.
 FieldState _listOpState(ChangeRecord c, ListOperation op) {
   final nodes = <String, RgaNode>{};
-  // A delete or a move names a node this replica may not have seen yet. The
-  // tombstone is kept, so a late insert of that node stays deleted.
-  RgaNode tomb(HLC id) =>
-      RgaNode(id: id, nodeId: c.nodeId, parentId: HLC.zero, tombstone: true);
   switch (op.op) {
     case ListOpType.insert:
       final id = op.nodeId.isZero ? c.hlc : op.nodeId;
@@ -219,11 +215,13 @@ FieldState _listOpState(ChangeRecord c, ListOperation op) {
         value: op.value ?? const JsonValue(null),
       );
     case ListOpType.delete:
-      nodes[hlcString(op.nodeId)] = tomb(op.nodeId);
+      // The tombstone is kept even when the insert has not arrived yet, and
+      // mergeList gives it the late insert's position.
+      nodes[hlcString(op.nodeId)] = placeholderNode(op.nodeId);
     case ListOpType.move:
       // A move tombstones the old id and re-inserts the value under the new
       // parent, with the op's clock as the new id.
-      nodes[hlcString(op.nodeId)] = tomb(op.nodeId);
+      nodes[hlcString(op.nodeId)] = placeholderNode(op.nodeId);
       nodes[hlcString(c.hlc)] = RgaNode(
         id: c.hlc,
         nodeId: c.nodeId,
@@ -298,30 +296,15 @@ FieldState _applyDocument(FieldState? local, ChangeRecord c) {
   }
   final doc = local?.docState ?? const DocumentCrdtState();
   final (hlc, node) = _pickNewer(local, c);
-  if (c.tombstone) {
-    // A path delete is last-writer-wins guarded: it removes only what the op
-    // could have observed, and takes the path's children with it.
-    final existing = doc.fields[op.path];
-    if (existing != null && c.hlc.isAfter(existing.hlc)) {
-      final prefix = '${op.path}.';
-      return documentFieldState(
-        DocumentCrdtState({
-          for (final e in doc.fields.entries)
-            if (e.key != op.path && !e.key.startsWith(prefix)) e.key: e.value,
-        }, doc.resetHlc),
-        hlc,
-        node,
-      );
-    }
-    return documentFieldState(doc, hlc, node);
-  }
-  final remote = DocumentCrdtState({
-    op.path: FieldState(
-      type: CrdtType.lww,
-      hlc: c.hlc,
-      nodeId: c.nodeId,
-      value: op.hasValue ? JsonValue(op.value) : null,
-    ),
-  });
+  final remote = c.tombstone
+      ? DocumentCrdtState(const {}, null, {op.path: c.hlc})
+      : DocumentCrdtState({
+          op.path: FieldState(
+            type: CrdtType.lww,
+            hlc: c.hlc,
+            nodeId: c.nodeId,
+            value: op.hasValue ? JsonValue(op.value) : null,
+          ),
+        });
   return documentFieldState(mergeDocument(doc, remote), hlc, node);
 }

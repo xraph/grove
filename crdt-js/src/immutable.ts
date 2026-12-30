@@ -15,18 +15,6 @@ export function withEntry<T>(
   return { ...rec, [key]: value };
 }
 
-/** Record with every key matching `drop` removed. Survivors are shared. */
-export function withoutKeys<T>(
-  rec: Record<string, T>,
-  drop: (key: string) => boolean
-): Record<string, T> {
-  const out: Record<string, T> = {};
-  for (const k of Object.keys(rec)) {
-    if (!drop(k)) out[k] = rec[k];
-  }
-  return out;
-}
-
 /** Array with one element appended. */
 export function withAppended<T>(arr: readonly T[] | undefined, value: T): T[] {
   return arr ? [...arr, value] : [value];

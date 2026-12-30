@@ -59,12 +59,6 @@ type applyStep struct {
 type applyCase struct {
 	Name  string      `json:"name"`
 	Steps []applyStep `json:"steps"`
-	// NondeterministicValue marks a case whose document states hold a leaf
-	// and a nested path under it. Go's Resolve walks a map, so which of the
-	// two wins in the resolved "value" changes from run to run. The fixture
-	// leaves that top-level "value" out, and the Dart test drops it from its
-	// own result before comparing.
-	NondeterministicValue bool `json:"nondeterministic_value,omitempty"`
 }
 
 type mergeStateCase struct {
@@ -303,22 +297,6 @@ func writeCompact(path string, v any) {
 	must(0, os.WriteFile(path, append(data, '\n'), 0o644))
 }
 
-// nondeterministic drops each step's top-level "value", which Go computes by
-// walking a map when a leaf and a nested path collide.
-func nondeterministic(c applyCase) applyCase {
-	c.NondeterministicValue = true
-	for i := range c.Steps {
-		if c.Steps[i].Result == nil {
-			continue
-		}
-		var m map[string]json.RawMessage
-		must(0, json.Unmarshal(c.Steps[i].Result, &m))
-		delete(m, "value")
-		c.Steps[i].Result = must(json.Marshal(m))
-	}
-	return c
-}
-
 func applyCases() []applyCase {
 	lww := func(v string, clock crdt.HLC) crdt.ChangeRecord {
 		c := ch("title", crdt.TypeLWW, clock)
@@ -506,13 +484,13 @@ func applyCases() []applyCase {
 			docRaw(`{"path":"c.f","value":null}`, h(4, 0, "a")),
 			docRaw(`{"path":"c.g","value":1,"Value":2}`, h(5, 0, "a")),
 			docRaw(`{"path":"c.h","value":3,"PATH":null}`, h(6, 0, "a"))),
-		nondeterministic(run("document_tombstone_prefix",
+		run("document_tombstone_prefix",
 			docPath("a", `1`, false, h(1, 0, "a")),
 			docPath("a.b", `2`, false, h(2, 0, "a")),
 			docPath("a.b.c", `3`, false, h(3, 0, "a")),
 			docPath("ab", `4`, false, h(4, 0, "a")),
 			docPath("a", `null`, true, h(5, 0, "a")),
-			docPath("zz", `null`, true, h(6, 0, "a")))),
+			docPath("zz", `null`, true, h(6, 0, "a"))),
 		run("counter_state_carrier",
 			counterState(map[string]int64{"a": 4}, map[string]int64{"a": 1}, h(1, 0, "a")),
 			counterState(map[string]int64{"a": 2, "b": 5}, nil, h(2, 0, "b")),

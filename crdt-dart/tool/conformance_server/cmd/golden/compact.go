@@ -258,6 +258,16 @@ func compactCases() []compactCase {
 			return d
 		}()),
 		docCase("document_with_nothing_compactable", ch1(10), flat),
+		docCase("document_drops_path_deletes_older_than_the_horizon", ch1(10), func() *crdt.State {
+			paths := crdt.NewDocumentCRDTState()
+			must(0, paths.SetField("live", 1, ch1(1), "n1"))
+			paths.DeleteFieldAt("old", ch1(5))
+			paths.DeleteFieldAt("edge", ch1(10))
+			paths.DeleteFieldAt("new", ch1(15))
+			d := crdt.NewState("t", "p")
+			d.Fields["meta"] = paths.ToFieldState(ch1(15), "n1")
+			return d
+		}()),
 	)
 	return cases
 }

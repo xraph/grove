@@ -1276,8 +1276,10 @@ final class CrdtStore {
         if (inner != null && inner.hlc == old.hlc) {
           fields[path] = inner.copyWith(hlc: hlc, nodeId: hlc.node);
         }
+        final deleted = {...fs.docState!.deleted};
+        if (deleted[path] == old.hlc) deleted[path] = hlc;
         return documentFieldState(
-          DocumentCrdtState(fields, fs.docState!.resetHlc),
+          DocumentCrdtState(fields, fs.docState!.resetHlc, deleted),
           fieldHlc,
           fieldNode,
         );

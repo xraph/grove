@@ -18,9 +18,9 @@ import type {
 } from "./types.js";
 import { compareUTF8 } from "./utf8.js";
 export { compareUTF8 } from "./utf8.js";
-import { hlcAfter, hlcCompare, hlcString } from "./hlc.js";
+import { hlcAfter, hlcCompare, hlcIsZero, hlcString } from "./hlc.js";
 import { mergeText, newTextState, applyTextOpTo, textValue } from "./text.js";
-import { withEntry, withoutKeys, withAppended, withFlags } from "./immutable.js";
+import { withEntry, withAppended, withFlags } from "./immutable.js";
 
 // --- LWW Register ---
 
@@ -333,8 +333,40 @@ export function newRGAListState(): RGAListState {
 }
 
 /**
- * Merge two RGA list states. For each node key, the version with the
- * higher HLC wins; if equal, prefer non-tombstoned.
+ * The node a delete leaves when its insert has not arrived yet: it knows the
+ * element's id and nothing else, so it sits at the head with no value until
+ * the insert brings the real position. Mirrors Go rgaPlaceholder.
+ */
+function placeholderNode(id: HLC): RGANode {
+  return { id, node_id: id.node, parent_id: { ts: 0, c: 0, node: "" }, value: null, tombstone: true };
+}
+
+function isPlaceholder(n: RGANode): boolean {
+  return n.tombstone === true && hlcIsZero(n.parent_id) && (n.value === null || n.value === undefined);
+}
+
+/**
+ * Merge two copies of one node. A tombstone on either side wins, and a node
+ * that only a delete has named so far takes its position and value from the
+ * side that has the insert. Returns `existing` itself when nothing changes.
+ * Mirrors Go MergeList.
+ */
+function mergeNode(existing: RGANode | undefined, incoming: RGANode): RGANode {
+  if (!existing) return { ...incoming };
+  const known = isPlaceholder(existing)
+    ? existing.node_id === existing.id.node && isPlaceholder(incoming)
+    : existing.tombstone || !incoming.tombstone;
+  if (known) return existing;
+  const merged: RGANode = { ...(isPlaceholder(existing) ? incoming : existing) };
+  if (existing.tombstone || incoming.tombstone) merged.tombstone = true;
+  // Older versions named the deleting node here; settle on one name.
+  if (isPlaceholder(merged)) merged.node_id = merged.id.node;
+  return merged;
+}
+
+/**
+ * Merge two RGA list states node by node: the union of both, where a delete
+ * on either side wins. The order the sides arrive in does not matter.
  */
 export function mergeListState(
   local: RGAListState | undefined,
@@ -344,23 +376,12 @@ export function mergeListState(
   if (!remote) return local;
 
   const merged = newRGAListState();
-
-  // Copy local nodes.
   for (const [key, node] of Object.entries(local.nodes)) {
     merged.nodes[key] = { ...node };
   }
-
-  // Merge remote nodes. Same key = same node; tombstone wins if either
-  // side is tombstoned (matches Go MergeList).
-  for (const [key, remoteNode] of Object.entries(remote.nodes)) {
-    const existing = merged.nodes[key];
-    if (!existing) {
-      merged.nodes[key] = { ...remoteNode };
-    } else if (remoteNode.tombstone && !existing.tombstone) {
-      merged.nodes[key] = { ...existing, tombstone: true };
-    }
+  for (const [key, node] of Object.entries(remote.nodes)) {
+    merged.nodes[key] = mergeNode(merged.nodes[key], node);
   }
-
   return merged;
 }
 
@@ -430,9 +451,56 @@ export function newDocumentCRDTState(): DocumentCRDTState {
   return { fields: {} };
 }
 
+const hasOwn = (rec: object, key: string): boolean =>
+  Object.prototype.hasOwnProperty.call(rec, key);
+
+/** Whether a delete of one of the path's ancestors is newer than the clock. */
+function deletedAbove(deleted: Record<string, HLC>, path: string, clock: HLC): boolean {
+  for (let i = path.lastIndexOf("."); i >= 0; i = i === 0 ? -1 : path.lastIndexOf(".", i - 1)) {
+    const parent = path.slice(0, i);
+    if (hasOwn(deleted, parent) && hlcAfter(deleted[parent], clock)) return true;
+  }
+  return false;
+}
+
+/**
+ * The latest delete of each path, without the ones that a whole-document
+ * replacement or a newer delete of an ancestor already covers. Undefined
+ * when none are left. Mirrors Go mergeDeletes.
+ */
+function mergeDeletes(
+  reset: HLC | undefined,
+  a: Record<string, HLC> | undefined,
+  b: Record<string, HLC> | undefined
+): Record<string, HLC> | undefined {
+  if (!a && !b) return undefined;
+  const byPath = new Map(Object.entries(a ?? {}));
+  for (const [path, at] of Object.entries(b ?? {})) {
+    const known = byPath.get(path);
+    if (!known || hlcAfter(at, known)) byPath.set(path, at);
+  }
+  const latest = Object.fromEntries(byPath);
+  const kept = [...byPath].filter(([path, at]) =>
+    (!reset || hlcAfter(at, reset)) && !deletedAbove(latest, path, at));
+  return kept.length > 0 ? Object.fromEntries(kept) : undefined;
+}
+
+/**
+ * Whether a state at the path is older than a whole-document replacement or
+ * a delete that covers it. Mirrors Go DocumentCRDTState.discards.
+ */
+function discards(doc: DocumentCRDTState, path: string, field: FieldState): boolean {
+  if (doc.reset_hlc && hlcAfter(doc.reset_hlc, field.hlc)) return true;
+  if (!doc.deleted) return false;
+  return (hasOwn(doc.deleted, path) && hlcAfter(doc.deleted[path], field.hlc)) ||
+    deletedAbove(doc.deleted, path, field.hlc);
+}
+
 /**
  * Merge two nested document CRDT states by merging each field using
- * the same mergeFieldState logic (recursive for nested documents).
+ * the same mergeFieldState logic (recursive for nested documents). States
+ * older than a whole-document replacement or a path delete on either side
+ * are discarded.
  */
 export function mergeDocumentState(
   local: DocumentCRDTState | undefined,
@@ -448,42 +516,49 @@ export function mergeDocumentState(
       ? remote.reset_hlc
       : local.reset_hlc;
   if (reset) merged.reset_hlc = reset;
+  const deleted = mergeDeletes(reset, local.deleted, remote.deleted);
+  if (deleted) merged.deleted = deleted;
+
+  // A Map, so that a path named like an object member ("constructor",
+  // "__proto__") is a path like any other.
+  const fields = new Map<string, FieldState>();
 
   // Copy local fields.
   for (const [key, field] of Object.entries(local.fields)) {
-    if (reset && hlcAfter(reset, field.hlc)) continue;
-    merged.fields[key] = { ...field };
+    if (discards(merged, key, field)) continue;
+    fields.set(key, { ...field });
   }
 
   // Merge remote fields.
   for (const [key, remoteField] of Object.entries(remote.fields)) {
-    if (reset && hlcAfter(reset, remoteField.hlc)) continue;
-    const existing = merged.fields[key];
+    if (discards(merged, key, remoteField)) continue;
+    const existing = fields.get(key);
     if (!existing) {
-      merged.fields[key] = { ...remoteField };
+      fields.set(key, { ...remoteField });
     } else {
       // For nested docs and lists, merge the sub-state.
       if (existing.type === "list" && remoteField.type === "list") {
-        merged.fields[key] = {
+        fields.set(key, {
           ...existing,
           hlc: hlcAfter(remoteField.hlc, existing.hlc) ? remoteField.hlc : existing.hlc,
           list_state: mergeListState(existing.list_state, remoteField.list_state),
-        };
+        });
       } else if (existing.type === "document" && remoteField.type === "document") {
-        merged.fields[key] = {
+        fields.set(key, {
           ...existing,
           hlc: hlcAfter(remoteField.hlc, existing.hlc) ? remoteField.hlc : existing.hlc,
           doc_state: mergeDocumentState(existing.doc_state, remoteField.doc_state),
-        };
+        });
       } else {
         // Different types or scalar types — higher HLC wins.
         if (hlcAfter(remoteField.hlc, existing.hlc)) {
-          merged.fields[key] = { ...remoteField };
+          fields.set(key, { ...remoteField });
         }
       }
     }
   }
 
+  merged.fields = Object.fromEntries(fields);
   return merged;
 }
 
@@ -525,6 +600,17 @@ export function documentResolve(state: DocumentCRDTState): Record<string, unknow
 // --- Field-Level Merge ---
 
 /**
+ * Whether a field is a document that holds nothing but path deletes. A device
+ * can record those before it knows what type the field has, so a local field
+ * like this gives way to one of another type. A state another device sends
+ * does prove its type, so it gets no such exception.
+ */
+export function onlyPathDeletes(fs: FieldState): boolean {
+  return fs.type === "document" && !fs.doc_state?.reset_hlc &&
+    Object.keys(fs.doc_state?.fields ?? {}).length === 0;
+}
+
+/**
  * Merge two full FieldStates of the same type (state-based propagation).
  * Mirrors Go MergeEngine.MergeField.
  */
@@ -533,6 +619,7 @@ export function mergeFullFieldState(
   remote: FieldState
 ): FieldState {
   if (!local) return remote;
+  if (local.type !== remote.type && onlyPathDeletes(local)) return remote;
   const newerMeta = hlcAfter(remote.hlc, local.hlc)
     ? { hlc: remote.hlc, node_id: remote.node_id }
     : { hlc: local.hlc, node_id: local.node_id };
@@ -608,6 +695,10 @@ export function mergeFieldState(
   // Full-state carrier: pure state-based merge.
   if (change.state) {
     return mergeFullFieldState(local, change.state);
+  }
+  if (local && local.type !== change.crdt_type) {
+    if (onlyPathDeletes(local)) local = null;
+    else if (change.crdt_type === "document" && change.tombstone) return local;
   }
 
   switch (change.crdt_type) {
@@ -696,43 +787,30 @@ export function mergeFieldState(
       const localList = local?.list_state ?? newRGAListState();
       let nodes = localList.nodes;
 
-      const tombstoneAt = (id: HLC): void => {
-        const key = hlcKey(id);
-        const existing = nodes[key];
-        nodes = withEntry(nodes, key, existing
-          ? { ...existing, tombstone: true }
-          // Keep the tombstone even when the insert hasn't arrived:
-          // a late insert must stay deleted (matches Go).
-          : {
-              id,
-              node_id: change.node_id,
-              parent_id: { ts: 0, c: 0, node: "" },
-              value: undefined,
-              tombstone: true,
-            });
+      const put = (node: RGANode): void => {
+        const key = hlcKey(node.id);
+        const next = mergeNode(nodes[key], node);
+        if (next !== nodes[key]) nodes = withEntry(nodes, key, next);
       };
 
       if (change.list_op) {
         const op = change.list_op;
-        if (op.op === "insert" && op.node_id) {
-          nodes = withEntry(nodes, hlcKey(op.node_id), {
-            id: op.node_id,
-            node_id: change.node_id,
-            parent_id: op.parent_id ?? { ts: 0, c: 0, node: "" },
-            value: op.value,
-          });
+        const inserted = (id: HLC): RGANode => ({
+          id,
+          node_id: change.node_id,
+          parent_id: op.parent_id ?? { ts: 0, c: 0, node: "" },
+          value: op.value,
+        });
+        if (op.op === "insert") {
+          // Go always sends node_id, zero when the op's own clock is the id.
+          put(inserted(op.node_id && !hlcIsZero(op.node_id) ? op.node_id : change.hlc));
         } else if (op.op === "delete" && op.node_id) {
-          tombstoneAt(op.node_id);
+          put(placeholderNode(op.node_id));
         } else if (op.op === "move" && op.node_id) {
           // Move = tombstone the old id + re-insert under the new parent
           // with the op's HLC as the new id (matches Go).
-          tombstoneAt(op.node_id);
-          nodes = withEntry(nodes, hlcKey(change.hlc), {
-            id: change.hlc,
-            node_id: change.node_id,
-            parent_id: op.parent_id ?? { ts: 0, c: 0, node: "" },
-            value: op.value,
-          });
+          put(placeholderNode(op.node_id));
+          put(inserted(change.hlc));
         }
       }
 
@@ -750,37 +828,20 @@ export function mergeFieldState(
       const payload = change.value as { path?: string; value?: unknown } | undefined;
       const path = payload?.path;
       if (path) {
-        if (change.tombstone) {
-          // LWW-guarded path delete (matches Go applyDocumentChange).
-          const existing = localDoc.fields[path];
-          if (existing && hlcAfter(change.hlc, existing.hlc)) {
-            const prefix = path + ".";
-            return {
-              type: "document",
-              ...pickNewer(local, change),
-              doc_state: {
-                ...localDoc,
-                fields: withoutKeys(
-                  localDoc.fields,
-                  (k) => k === path || k.startsWith(prefix)
-                ),
+        // A path write or a path delete is a one-entry document state, merged
+        // like any other (matches Go applyDocumentChange).
+        const remoteDoc: DocumentCRDTState = change.tombstone
+          ? { fields: {}, deleted: { [path]: change.hlc } }
+          : {
+              fields: {
+                [path]: { type: "lww", hlc: change.hlc, node_id: change.node_id, value: payload?.value },
               },
             };
-          }
-        } else {
-          const remoteDoc = newDocumentCRDTState();
-          remoteDoc.fields[path] = {
-            type: "lww",
-            hlc: change.hlc,
-            node_id: change.node_id,
-            value: payload?.value,
-          };
-          return {
-            type: "document",
-            ...pickNewer(local, change),
-            doc_state: mergeDocumentState(localDoc, remoteDoc),
-          };
-        }
+        return {
+          type: "document",
+          ...pickNewer(local, change),
+          doc_state: mergeDocumentState(localDoc, remoteDoc),
+        };
       }
       return {
         type: "document",

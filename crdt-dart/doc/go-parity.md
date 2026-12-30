@@ -4,7 +4,7 @@
 
 1. Field HLC after applying a counter, set, list or document change: Go keeps the newer of local and change HLC (`MergeField`, `pickNewer`). crdt-js stamps the change HLC, so a redelivered older change regresses the field clock.
 2. Nested document state merge: Go merges same-type paths with `MergeField`, so counters, sets and text merge. crdt-js merges only list and document sub-states and resolves every other same-type pair by higher HLC.
-3. List insert with a zero `node_id`: Go uses the change HLC as the node id. crdt-js requires a truthy `node_id`, and since Go always emits the zero struct, crdt-js inserts under the zero key.
+3. List insert with a zero `node_id`: Go uses the change HLC as the node id. crdt-js did not until it was fixed with the delivery-order bugs: it inserted under the zero key.
 4. Set element keys: Go keys by the raw element bytes as sent, and by `json.Marshal` (sorted object keys, with `<`, `>`, `&`, U+2028 and U+2029 escaped) for its own adds. crdt-js uses `JSON.stringify`, so an element such as `"a<b"` gets a different key and a crdt-js remove cannot match a Go add. Go sorts elements by bytes; crdt-js sorts by UTF-16 units.
 5. Record delete: crdt-js pushes `field: ""` with `crdt_type: "lww"`. Go stores a `_tombstone` row and emits `crdt_type: ""`, which Go's own `ValidateChangeRecord` would reject if relayed.
 6. Tombstones: Go `MergeState` lets a tombstone win only when it is newer than every field write. Go server storage (`ReadState`) and crdt-js treat tombstones as sticky. Dart applies changes sticky, matching what the server serves, and ports `MergeState` exactly for state-level merges.
@@ -21,7 +21,8 @@ Go has no opinion on these, or an opinion that does not survive the trip into Da
 - A lone surrogate in a string becomes U+FFFD. Go has already decoded it that way by the time it hits a struct, so Dart does the same on the way in and when it compares node ids.
 - Text offsets are runes (code points), as in Go, never UTF-16 units. An emoji counts as one.
 - Set keys are byte-exact, as in Go. A received element keeps the bytes it arrived with, and Dart's own adds use the `json.Marshal` form.
-- When a document holds both a leaf value at a path and nested paths under it, Go walks a map, so which one wins depends on iteration order. Dart applies paths in ascending length with a stable tie-break, so the nested path always wins and the answer never changes between runs.
+- When a document holds both a leaf value at a path and nested paths under it, the nested path wins, whichever is newer, in Go and in Dart. Go used to walk a map, so its answer changed between reads.
+- A document path delete is recorded in the state (`deleted`: path to clock) by Go, crdt-js and Dart alike. It removes everything at and under the path that is older than the delete, whenever that arrives, and nothing that is newer. Versions without the record drop it when they rewrite a state, and an older edit can then bring the path back.
 - A push is marked rejected only when the server's text says so (a validation, drift, batch-size or hook message under a 400, 422, 500 or WebSocket error frame). A 401, 403, 408, 429, 413 or any other 5xx is never read as a verdict on a change. Those changes stay pushable and the engine retries later.
 - Plugin hooks fail closed. A `beforeWrite`, `beforeMerge`, `beforePull`, `beforePush` or transform hook that throws cancels the operation, and `beforePersist` and `afterHydrate` rethrow, so plaintext is never stored and ciphertext is never served. crdt-js lets the exception escape instead.
 

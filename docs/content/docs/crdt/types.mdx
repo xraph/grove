@@ -251,7 +251,7 @@ MergeList(local, remote):
   return filter(result, not in merged.Tombstones)
 ```
 
-Each node carries: `ID` (unique), `ParentID` (insert position), `Value`, `HLC` (creation timestamp), and an optional `Tombstone` flag. Concurrent inserts at the same position are ordered by HLC, giving a deterministic total order.
+Each node carries: `ID` (unique), `ParentID` (insert position), `Value`, `HLC` (creation timestamp), and an optional `Tombstone` flag. Concurrent inserts at the same position are ordered by HLC, giving a deterministic total order. A delete can arrive before the insert it refers to. The item then stays deleted, and the insert still supplies the position that later items hang on.
 
 ### Concurrent Update Example
 
@@ -325,8 +325,10 @@ A hierarchical document CRDT that supports per-path field merging with heterogen
 
 ```
 MergeDocument(local, remote):
+  merged.Deleted = latest delete per path from both sides
   allPaths = union(keys(local.Fields), keys(remote.Fields))
   for each path in allPaths:
+    // Skip a side older than a delete of the path or of a parent of it
     localField  = local.Fields[path]
     remoteField = remote.Fields[path]
 
@@ -372,10 +374,25 @@ After sync: stats.viewCount = 8 (counter merge)
 type DocumentCRDTState struct {
     Fields   map[string]*FieldState `json:"fields"`
     ResetHLC *HLC                   `json:"reset_hlc,omitempty"`
+    Deleted  map[string]HLC         `json:"deleted,omitempty"`
 }
 ```
 
 Each entry in `Fields` is keyed by the dot-notation path and holds a standard `FieldState` with its own CRDT type (`TypeLWW`, `TypeCounter`, `TypeSet`, or `TypeList`).
+
+Deleting a path removes everything at and under it that is older than the delete, and records the delete in `deleted`. An older edit that arrives later stays deleted, and a newer one is kept. As with `reset_hlc`, clients that don't know the marker discard it, so upgrade the Go, TypeScript and Dart sides together.
+
+`State.Compact` drops the records older than its horizon. The same rules apply to deleted list items and removed set tags.
+
+The metadata store keeps one row per device and merges the rows on read. If you compact stored records yourself:
+
+- Stop all writes to the record until you're done: pushes, the server's own changes to the model, and any `Syncer`. The write-back overwrites anything saved in between.
+- Write the result over every device's row of the field (the rows in `_<table>_crdt` with the same `pk_hash` and `field_name`). A row left as it was can still hold the deleted value, and it comes back on the next read.
+- Write with `WriteFieldStateAt`. It picks the row by the state's `NodeID`, so set that to each row's `node_id` in turn. Use a cursor past the highest `hlc_ts` and `hlc_counter` in the shadow table. `WriteFieldState` puts the rows back at the field's own clock, and a device that has already pulled past that point misses any edit it hadn't received yet.
+
+A path can hold a value while a path under it holds one too, such as `a = 5` and `a.b = 1`. The nested one wins, whichever is newer: this resolves to `{"a": {"b": 1}}` in Go and Dart. The TypeScript client returns documents flat, keyed by full path, so there you see both.
+
+Counters, sets and lists inside a document compare only their latest clock with a delete of their path. Deleting a path that others are still counting on can therefore give a different result depending on which states merge first.
 
 Assigning a document through an ORM model replaces its whole value. The snapshot carries `reset_hlc`, and merge discards path states older than that clock. This keeps removed fields from returning when an offline peer reconnects, while later path edits still merge. You need Go, TypeScript and Dart clients that preserve this marker before relying on whole-document replacements; older clients discard it.
 
