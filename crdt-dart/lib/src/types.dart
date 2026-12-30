@@ -638,10 +638,21 @@ final class RgaListState {
 @immutable
 final class DocumentCrdtState {
   /// Creates a document CRDT state.
-  const DocumentCrdtState([this.fields = const {}, this.resetHlc]);
+  const DocumentCrdtState([
+    this.fields = const {},
+    this.resetHlc,
+    this.deleted = const {},
+  ]);
 
   /// Whole-document replacement floor. Older paths cannot return on replay.
   final HLC? resetHlc;
+
+  /// Deleted path to the clock of its latest delete.
+  ///
+  /// A delete covers the path and everything under it, so an older edit there
+  /// cannot return when it arrives late. States written by older versions have
+  /// none.
+  final Map<String, HLC> deleted;
 
   /// Field states keyed by dotted path.
   final Map<String, FieldState> fields;
@@ -650,6 +661,8 @@ final class DocumentCrdtState {
   Map<String, Object?> toJson() => {
     'fields': {for (final e in fields.entries) e.key: e.value.toJson()},
     if (resetHlc != null) 'reset_hlc': resetHlc!.toJson(),
+    if (deleted.isNotEmpty)
+      'deleted': {for (final e in deleted.entries) e.key: e.value.toJson()},
   };
 
   /// Decodes the Go wire form.
@@ -658,6 +671,7 @@ final class DocumentCrdtState {
     wireObj(j)['reset_hlc'] == null
         ? null
         : HLC.fromJson(wireObj(j)['reset_hlc']),
+    wireMap(wireObj(j)['deleted'], HLC.fromJson),
   );
 }
 

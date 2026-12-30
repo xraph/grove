@@ -22,7 +22,13 @@ import (
 //     ids are kept as tombstones so late-arriving inserts stay deleted;
 //   - text changes fold TextOp (insert/delete/format);
 //   - lww and document changes fold Value (document values are {path, value}
-//     path writes, or path deletes when the record is tombstoned).
+//     path writes, or path deletes when the record is tombstoned; a delete
+//     takes the path and everything under it that is older than the delete).
+//
+// Changes give one result in whatever order they arrive, and a repeat changes
+// nothing, with two exceptions. A text op needs the insert it refers to. A set
+// remove with nil Tags looks at what has arrived so far, so a device that
+// observed no add must send an empty, non-nil Tags instead.
 //
 // local may be nil (first op for the field). The change is never mutated.
 func ApplyChange(engine *MergeEngine, local *FieldState, c *ChangeRecord) (*FieldState, error) {
@@ -193,22 +199,15 @@ func listOpState(c *ChangeRecord) (*FieldState, error) {
 		}
 
 	case ListOpDelete:
-		// Keep the tombstone even when the insert hasn't arrived yet:
-		// MergeList's tombstone-OR makes the late insert stay deleted.
-		remote.Nodes[rgaNodeKey(c.ListOp.NodeID)] = &RGANode{
-			ID:        c.ListOp.NodeID,
-			NodeID:    c.NodeID,
-			Tombstone: true,
-		}
+		// Keep the tombstone even when the insert hasn't arrived yet.
+		// MergeList keeps the late insert deleted and takes its position,
+		// so items inserted after it stay where they belong.
+		remote.Nodes[rgaNodeKey(c.ListOp.NodeID)] = rgaPlaceholder(c.ListOp.NodeID)
 
 	case ListOpMove:
 		// Move = tombstone the old id + re-insert the value under the new
 		// parent with the op's HLC as the new id.
-		remote.Nodes[rgaNodeKey(c.ListOp.NodeID)] = &RGANode{
-			ID:        c.ListOp.NodeID,
-			NodeID:    c.NodeID,
-			Tombstone: true,
-		}
+		remote.Nodes[rgaNodeKey(c.ListOp.NodeID)] = rgaPlaceholder(c.ListOp.NodeID)
 		remote.Nodes[rgaNodeKey(c.HLC)] = &RGANode{
 			ID:       c.HLC,
 			NodeID:   c.NodeID,
@@ -241,33 +240,18 @@ func applyDocumentChange(engine *MergeEngine, local *FieldState, c *ChangeRecord
 		return nil, fmt.Errorf("crdt: document change missing path")
 	}
 
-	doc := DocumentFromFieldState(local)
-	if doc == nil {
-		doc = NewDocumentCRDTState()
-	}
-
-	if c.Tombstone {
-		// Path delete, LWW-guarded: only delete what the op could have
-		// observed (mirrors crdt-js applyDocumentFieldDelete).
-		if existing := doc.GetField(op.Path); existing != nil && c.HLC.After(existing.HLC) {
-			doc.DeleteField(op.Path)
-		}
-		return doc.ToFieldState(pickNewer(local, c)), nil
-	}
-
 	remote := NewDocumentCRDTState()
-	remote.SetFieldState(op.Path, &FieldState{
-		Type:   TypeLWW,
-		HLC:    c.HLC,
-		NodeID: c.NodeID,
-		Value:  op.Value,
-	})
-	merged, err := MergeDocument(doc, remote)
-	if err != nil {
-		return nil, fmt.Errorf("crdt: apply document path %q: %w", op.Path, err)
+	if c.Tombstone {
+		remote.DeleteFieldAt(op.Path, c.HLC)
+	} else {
+		remote.SetFieldState(op.Path, &FieldState{
+			Type:   TypeLWW,
+			HLC:    c.HLC,
+			NodeID: c.NodeID,
+			Value:  op.Value,
+		})
 	}
-	_ = engine // document merge is path-wise; engine kept for symmetry
-	return merged.ToFieldState(pickNewer(local, c)), nil
+	return engine.MergeField(local, remote.ToFieldState(c.HLC, c.NodeID))
 }
 
 // pickNewer returns the HLC/node pair of whichever of local state or the

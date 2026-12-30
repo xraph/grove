@@ -36,6 +36,7 @@ import {
   tagKey,
   setElementKey,
   canonicalSetState,
+  onlyPathDeletes,
 } from "./merge.js";
 import {
   newTextState,
@@ -50,7 +51,7 @@ import {
   textRefAt,
   textIndexOf,
 } from "./text.js";
-import { withEntry, withoutKeys } from "./immutable.js";
+import { withEntry } from "./immutable.js";
 import { MemoryStorage } from "./storage.js";
 import { UndoManager } from "./undo.js";
 import type { UndoEntry } from "./undo.js";
@@ -766,9 +767,6 @@ export class CRDTStore {
   ): ChangeRecord {
     this.assertPendingCapacity();
     const hlc = this.clock.now();
-    // For nested document fields, we store the path as the field and
-    // the value in the change. The merge function handles applying it
-    // to the nested document state.
     const change: ChangeRecord = {
       table,
       pk,
@@ -780,7 +778,9 @@ export class CRDTStore {
     };
 
     const previousState = this.captureFieldState(table, pk, field);
-    this.applyDocumentFieldChange(table, pk, field, path, value, hlc);
+    // Merged like any other change, so a newer delete or replacement that has
+    // already arrived wins here as it does on every other device.
+    this.applyChangeInternal(change);
     this.undoManager.record(change, previousState);
     this.enqueuePending(change);
     this.persistDocument(table, pk);
@@ -812,7 +812,7 @@ export class CRDTStore {
     };
 
     const previousState = this.captureFieldState(table, pk, field);
-    this.applyDocumentFieldDelete(table, pk, field, path, hlc);
+    this.applyChangeInternal(change);
     this.undoManager.record(change, previousState);
     this.enqueuePending(change);
     this.persistDocument(table, pk);
@@ -1552,7 +1552,12 @@ export class CRDTStore {
         if (!current) { this.setDocument(table, pk, doc); continue; }
         const fields = { ...doc.fields };
         for (const [field, state] of Object.entries(current.fields)) {
-          fields[field] = mergeFieldState(fields[field] ?? null, {
+          const known = fields[field];
+          // Paths deleted before loading, of a field that is no document. A
+          // document that a server emptied and sent before loading looks the
+          // same; the next pull of the record brings it back.
+          if (known && known.type !== state.type && onlyPathDeletes(state)) continue;
+          fields[field] = mergeFieldState(known ?? null, {
             table, pk, field, crdt_type: state.type, hlc: state.hlc,
             node_id: state.node_id, state,
           });
@@ -1854,64 +1859,6 @@ export class CRDTStore {
     }
 
     return result;
-  }
-
-  /**
-   * Apply a nested document field set directly to the document state.
-   */
-  private applyDocumentFieldChange(
-    table: string,
-    pk: string,
-    field: string,
-    path: string,
-    value: unknown,
-    hlc: HLC
-  ): void {
-    const doc = this.docOrEmpty(table, pk);
-    const existing = doc.fields[field];
-    const docState =
-      existing?.type === "document" && existing.doc_state
-        ? existing.doc_state
-        : { fields: {} };
-
-    this.setDocument(table, pk, this.withField(doc, field, {
-      type: "document",
-      hlc,
-      node_id: this.nodeID,
-      doc_state: {
-        ...docState,
-        fields: withEntry(docState.fields, path, {
-          type: "lww",
-          hlc,
-          node_id: this.nodeID,
-          value,
-        }),
-      },
-    }));
-  }
-
-  /**
-   * Apply a nested document field delete directly to the document state.
-   */
-  private applyDocumentFieldDelete(
-    table: string,
-    pk: string,
-    field: string,
-    path: string,
-    hlc: HLC
-  ): void {
-    const doc = this.docOrEmpty(table, pk);
-    const existing = doc.fields[field];
-    if (existing?.type !== "document" || !existing.doc_state) return;
-
-    this.setDocument(table, pk, this.withField(doc, field, {
-      ...existing,
-      hlc,
-      doc_state: {
-        ...existing.doc_state,
-        fields: withoutKeys(existing.doc_state.fields, (k) => k === path),
-      },
-    }));
   }
 
   private notifyListenersNow(table: string, pk: string): void {

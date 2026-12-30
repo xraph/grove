@@ -13,10 +13,25 @@ package crdt
 //   - Text states never drop addresses — tombstoned fragments are
 //     SKELETONIZED (content freed, adjacent skeletons coalesced), keeping
 //     every anchor resolvable forever, Yjs GC-marker style.
+//   - Documents drop the records of path deletes. Counters, sets, lists and
+//     text nested at a path are left alone.
+//
+// The contract covers stored copies too. The sync server's metadata store
+// keeps one row per device for a field and merges them on read, so a compacted
+// field must replace every device's row. Written over only one of them, a row
+// that still holds a dropped item, tag or path brings it back. Nothing else may
+// write to the record while that runs, or the write-back overwrites it: no
+// pushes, no changes the server makes to the model itself, and no [Syncer].
+//
+// The rows must go in with [MetadataStore.WriteFieldStateAt], which picks the
+// row by the state's NodeID, so set that to each row's node_id in turn. Use a
+// cursor past the highest hlc_ts and hlc_counter in the shadow table: at the
+// field's own clock, a device that has already pulled past it never gets an
+// edit that it had not pulled yet.
 //
 // All Compact methods return how many units they dropped (nodes, tags,
-// fragments coalesced away) so callers can meter GC effectiveness. A zero
-// horizon is a no-op.
+// fragments coalesced away, path deletes) so callers can meter GC
+// effectiveness. A zero horizon is a no-op.
 
 // Compact drops tombstoned leaf nodes older than the horizon, cascading
 // until no more can be dropped. Returns the number of nodes removed.
@@ -126,6 +141,21 @@ func (t *TextState) Compact(before HLC) int {
 	return dropped
 }
 
+// Compact drops the records of path deletes older than the horizon. By then
+// every replica, and every stored row, must have applied them: an older edit
+// that is still around comes back once the record is gone. Returns the number
+// of records dropped.
+func (d *DocumentCRDTState) Compact(before HLC) int {
+	dropped := 0
+	for path, at := range d.Deleted {
+		if before.After(at) {
+			delete(d.Deleted, path)
+			dropped++
+		}
+	}
+	return dropped
+}
+
 // Compact walks every field of a record state, compacting the types that
 // accumulate tombstones. Returns the total units dropped.
 func (st *State) Compact(before HLC) int {
@@ -146,6 +176,10 @@ func (st *State) Compact(before HLC) int {
 		case TypeText:
 			if fs.TextState != nil {
 				dropped += fs.TextState.Compact(before)
+			}
+		case TypeDocument:
+			if fs.DocState != nil {
+				dropped += fs.DocState.Compact(before)
 			}
 		}
 	}

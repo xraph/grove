@@ -181,9 +181,24 @@ func (l *RGAListState) sortedNodes() []*RGANode {
 	return result
 }
 
+// rgaPlaceholder is the node a delete leaves when its insert has not arrived
+// yet. It knows the element's id and nothing else, so it sits at the head
+// with no value until the insert brings the real position.
+func rgaPlaceholder(id HLC) *RGANode {
+	return &RGANode{ID: id, NodeID: id.NodeID, Tombstone: true}
+}
+
+// isPlaceholder reports whether n holds no more than rgaPlaceholder knows. A
+// nil value reads back from storage as null.
+func (n *RGANode) isPlaceholder() bool {
+	return n.Tombstone && n.ParentID.IsZero() &&
+		(len(n.Value) == 0 || string(n.Value) == "null")
+}
+
 // MergeList merges two RGA list states. The result contains all nodes from
-// both lists with tombstones preserved. This is commutative, associative,
-// and idempotent.
+// both lists with tombstones preserved. A node that only a delete has named
+// so far takes its position and value from the side that has the insert. This
+// is commutative, associative, and idempotent.
 func MergeList(local, remote *RGAListState) *RGAListState {
 	if local == nil {
 		return remote
@@ -204,8 +219,15 @@ func MergeList(local, remote *RGAListState) *RGAListState {
 	for key, remoteNode := range remote.Nodes {
 		if localNode, exists := merged.Nodes[key]; exists {
 			// Both have the same node. Tombstone wins (if either is tombstoned).
-			if remoteNode.Tombstone {
-				localNode.Tombstone = true
+			tombstone := localNode.Tombstone || remoteNode.Tombstone
+			if localNode.isPlaceholder() {
+				*localNode = *remoteNode
+			}
+			localNode.Tombstone = tombstone
+			if localNode.isPlaceholder() {
+				// Older versions named the deleting node here. Settle on
+				// one name, or two peers would keep swapping theirs.
+				localNode.NodeID = localNode.ID.NodeID
 			}
 		} else {
 			cp := *remoteNode

@@ -139,22 +139,44 @@ List<String> keysForElement(OrSetState s, Object? element) => [
 
 // --- RGA list ---
 
-/// Union of nodes; a tombstone on either side wins. Port of Go `MergeList`.
+/// The node a delete leaves when its insert has not arrived yet: it knows the
+/// element's id and nothing else, so it sits at the head with no value until
+/// the insert brings the real position. Port of Go `rgaPlaceholder`.
+RgaNode placeholderNode(HLC id) =>
+    RgaNode(id: id, nodeId: id.node, parentId: HLC.zero, tombstone: true);
+
+bool _isPlaceholder(RgaNode n) =>
+    n.tombstone && n.parentId.isZero && n.value.value == null;
+
+/// Merges two copies of one node, or returns [existing] itself when [incoming]
+/// adds nothing.
+RgaNode _mergeNode(RgaNode existing, RgaNode incoming) {
+  final placeholder = _isPlaceholder(existing);
+  final known = placeholder
+      ? existing.nodeId == existing.id.node && _isPlaceholder(incoming)
+      : existing.tombstone || !incoming.tombstone;
+  if (known) return existing;
+  final base = placeholder ? incoming : existing;
+  RgaNode copy(String nodeId) => RgaNode(
+    id: base.id,
+    nodeId: nodeId,
+    parentId: base.parentId,
+    value: base.value,
+    tombstone: true,
+  );
+  final merged = copy(base.nodeId);
+  // Older versions named the deleting node here; settle on one name.
+  return _isPlaceholder(merged) ? copy(base.id.node) : merged;
+}
+
+/// Union of nodes; a tombstone on either side wins, and a node that only a
+/// delete has named so far takes its position and value from the side that has
+/// the insert. Port of Go `MergeList`.
 RgaListState mergeList(RgaListState local, RgaListState remote) {
   final nodes = <String, RgaNode>{...local.nodes};
   for (final e in remote.nodes.entries) {
     final existing = nodes[e.key];
-    if (existing == null) {
-      nodes[e.key] = e.value;
-    } else if (e.value.tombstone && !existing.tombstone) {
-      nodes[e.key] = RgaNode(
-        id: existing.id,
-        nodeId: existing.nodeId,
-        parentId: existing.parentId,
-        value: existing.value,
-        tombstone: true,
-      );
-    }
+    nodes[e.key] = existing == null ? e.value : _mergeNode(existing, e.value);
   }
   return RgaListState(nodes);
 }
@@ -210,9 +232,45 @@ List<HLC> listNodeIds(RgaListState s) => [for (final n in _walkList(s)) n.id];
 
 // --- Document ---
 
-/// Path-wise merge. A type mismatch at a path resolves by the higher clock,
-/// which discards a merge of the two sides, so regrouping three states can
-/// give a different result (see [mergeState]). Port of Go `MergeDocument`.
+/// Whether a delete of one of [path]'s ancestors is newer than [clock].
+bool _deletedAbove(Map<String, HLC> deleted, String path, HLC clock) {
+  if (deleted.isEmpty) return false;
+  for (var i = path.indexOf('.'); i >= 0; i = path.indexOf('.', i + 1)) {
+    final at = deleted[path.substring(0, i)];
+    if (at != null && at.isAfter(clock)) return true;
+  }
+  return false;
+}
+
+/// The latest delete of each path, without the ones that a whole-document
+/// replacement or a newer delete of an ancestor already covers. Port of Go
+/// `mergeDeletes`.
+Map<String, HLC> _mergeDeletes(
+  HLC? reset,
+  Map<String, HLC> a,
+  Map<String, HLC> b,
+) {
+  if (a.isEmpty && b.isEmpty) return const {};
+  final latest = <String, HLC>{...a};
+  for (final e in b.entries) {
+    final have = latest[e.key];
+    if (have == null || e.value.isAfter(have)) latest[e.key] = e.value;
+  }
+  return {
+    for (final e in latest.entries)
+      if ((reset == null || e.value.isAfter(reset)) &&
+          !_deletedAbove(latest, e.key, e.value))
+        e.key: e.value,
+  };
+}
+
+/// Path-wise merge. States older than a whole-document replacement or a path
+/// delete on either side are discarded. Port of Go `MergeDocument`.
+///
+/// Regrouping three states can give a different result in two cases (see
+/// [mergeState]): a type mismatch at a path resolves by the higher clock, which
+/// discards a merge of the two sides, and a counter, set or list at a path that
+/// is also deleted or replaced compares only its latest clock with the delete.
 DocumentCrdtState mergeDocument(
   DocumentCrdtState local,
   DocumentCrdtState remote,
@@ -223,13 +281,18 @@ DocumentCrdtState mergeDocument(
       : remote.resetHlc != null && remote.resetHlc!.isAfter(local.resetHlc!)
       ? remote.resetHlc
       : local.resetHlc;
+  final deleted = _mergeDeletes(reset, local.deleted, remote.deleted);
+  // The state, unless a replacement or a delete that covers it is newer.
+  FieldState? kept(String path, FieldState? fs) {
+    if (fs == null || (reset != null && reset.isAfter(fs.hlc))) return null;
+    final at = deleted[path];
+    if (at != null && at.isAfter(fs.hlc)) return null;
+    return _deletedAbove(deleted, path, fs.hlc) ? null : fs;
+  }
+
   for (final path in <String>{...local.fields.keys, ...remote.fields.keys}) {
-    var l = local.fields[path];
-    var r = remote.fields[path];
-    if (reset != null) {
-      if (l != null && reset.isAfter(l.hlc)) l = null;
-      if (r != null && reset.isAfter(r.hlc)) r = null;
-    }
+    final l = kept(path, local.fields[path]);
+    final r = kept(path, remote.fields[path]);
     if (l == null && r == null) continue;
     try {
       out[path] = mergeField(l, r);
@@ -238,7 +301,7 @@ DocumentCrdtState mergeDocument(
       out[path] = r!.hlc.isAfter(l!.hlc) ? r : l;
     }
   }
-  return DocumentCrdtState(out, reset);
+  return DocumentCrdtState(out, reset, deleted);
 }
 
 /// The nested materialised view of a document. Port of Go `Resolve`.
@@ -247,8 +310,7 @@ DocumentCrdtState mergeDocument(
 /// it cannot change [s], including a leaf object that has no nested path.
 ///
 /// Paths apply in ascending length, so a nested path always wins over a leaf
-/// at its prefix. Go documents that intent, but walks a map, so the winner
-/// there depends on iteration order. When the leaf is itself an object, the
+/// at its prefix, whichever is newer. When the leaf is itself an object, the
 /// nested paths merge into a copy of it.
 Map<String, Object?> documentResolve(DocumentCrdtState s) {
   final result = <String, Object?>{};
@@ -446,14 +508,15 @@ HLC _latest(DocumentState s) {
 /// naming the field when two fields cannot merge, and an [ArgumentError] when
 /// both sides are `null`.
 ///
-/// Commutative, but not associative, exactly as in Go. Two cases break it:
+/// Commutative, but not associative, exactly as in Go. These cases break it:
 /// when both sides are tombstoned the later tombstone wins and the fields are
 /// ignored, so `(a, b), c` can differ from `a, (b, c)`; and a document path
 /// whose two sides have different types resolves by the higher clock and
 /// discards the merge of the two, so regrouping three states can lose a write.
-/// Fold remote states in one consistent order instead of regrouping them.
-/// Legacy set removes and document path deletes also depend on delivery order
-/// (see [applyChange]).
+/// A counter, set or list inside a document that is also deleted or replaced
+/// has the same limit. Fold remote states in one consistent order instead of
+/// regrouping them. Legacy set removes also depend on delivery order (see
+/// [applyChange]).
 DocumentState mergeState(DocumentState? local, DocumentState? remote) {
   if (local == null && remote == null) {
     throw ArgumentError('mergeState: both sides are null');

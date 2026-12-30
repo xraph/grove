@@ -233,5 +233,6 @@ export {
   compactListState,
   compactSetState,
   compactTextState,
+  compactDocumentState,
   compactDocument,
 } from "./compact.js";

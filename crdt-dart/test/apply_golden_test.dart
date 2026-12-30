@@ -25,9 +25,6 @@ void main() {
   group('applyChange matches Go ApplyChange', () {
     for (final c in applyCases) {
       test(c['name']! as String, () {
-        // Go resolves a leaf and a nested path under it by map order, so the
-        // fixture leaves the top-level value out of such a case.
-        final dropValue = c['nondeterministic_value'] == true;
         FieldState? local;
         var i = 0;
         for (final step in (c['steps']! as List<Object?>).cast<Json>()) {
@@ -52,9 +49,7 @@ void main() {
           } else {
             final next = applyChange(previous, change);
             local = next;
-            final gotJson = next.toJson();
-            if (dropValue) gotJson.remove('value');
-            final got = jsonDecode(encodeWire(gotJson));
+            final got = jsonDecode(encodeWire(next.toJson()));
             expect(
               jsonEquivalent(step['result'], got),
               isTrue,

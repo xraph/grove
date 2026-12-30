@@ -57,6 +57,12 @@ export interface ListOperation {
 export interface DocumentCRDTState {
   /** Whole-document replacement floor. Older path states cannot return on replay. */
   reset_hlc?: HLC;
+  /**
+   * Deleted path → clock of its latest delete. It covers the path and
+   * everything under it, so an older edit there cannot return when it
+   * arrives late. States written by older versions have none.
+   */
+  deleted?: Record<string, HLC>;
   fields: Record<string, FieldState>;
 }
 

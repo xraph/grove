@@ -10,7 +10,7 @@
 
 import type {
   RGAListState, ORSetState, ORSetTag, TextState, TextFragment,
-  DocumentState, FieldState, HLC,
+  DocumentCRDTState, DocumentState, FieldState, HLC,
 } from "./types.js";
 import { hlcAfter, hlcIsZero, hlcString } from "./hlc.js";
 import { removedKey, tagRemoved } from "./merge.js";
@@ -136,6 +136,26 @@ export function compactTextState(
   return dropped === 0 ? { state, dropped: 0 } : { state: { frags }, dropped };
 }
 
+/**
+ * Drop the records of path deletes older than the horizon. By then
+ * every replica and every stored copy must have applied them: an older edit
+ * that is still around comes back once the record is gone.
+ */
+export function compactDocumentState(
+  state: DocumentCRDTState,
+  before: HLC
+): { state: DocumentCRDTState; dropped: number } {
+  const all = Object.entries(state.deleted ?? {});
+  const kept = all.filter(([, at]) => !hlcAfter(before, at));
+  const dropped = all.length - kept.length;
+  if (dropped === 0) return { state, dropped: 0 };
+  const { deleted: _deleted, ...rest } = state;
+  return {
+    state: kept.length > 0 ? { ...rest, deleted: Object.fromEntries(kept) } : rest,
+    dropped,
+  };
+}
+
 /** Compact every compactable field of one document. */
 export function compactDocument(
   doc: DocumentState,
@@ -159,6 +179,10 @@ export function compactDocument(
       const r = compactTextState(fs.text_state, before);
       dropped += r.dropped;
       fields[name] = r.dropped ? { ...fs, text_state: r.state } : fs;
+    } else if (fs.type === "document" && fs.doc_state) {
+      const r = compactDocumentState(fs.doc_state, before);
+      dropped += r.dropped;
+      fields[name] = r.dropped ? { ...fs, doc_state: r.state } : fs;
     } else {
       fields[name] = fs;
     }

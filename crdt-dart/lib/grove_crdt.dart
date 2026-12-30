@@ -12,7 +12,7 @@ export 'src/errors.dart';
 export 'src/go_json.dart';
 export 'src/hlc.dart';
 export 'src/http_transport.dart';
-export 'src/merge.dart';
+export 'src/merge.dart' hide placeholderNode;
 export 'src/pending.dart';
 export 'src/plugin.dart';
 export 'src/presence.dart';
