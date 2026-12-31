@@ -65,6 +65,23 @@ void main() {
     expect(resp.latestHlc.ts, BigInt.from(9));
   });
 
+  test('a pull leaves out a change of an unknown type and keeps the rest', () {
+    Map<String, Object?> change(String pk, String type) => {
+      'table': 't',
+      'pk': pk,
+      'field': 'f',
+      'crdt_type': type,
+      'hlc': {'ts': '9', 'c': 0, 'node': 'n'},
+      'node_id': 'n',
+      'value': 1,
+    };
+    final json = {
+      'changes': [change('1', 'foo'), change('2', 'lww')],
+    };
+    expect(PullResponse.fromJson(json).changes.single.pk, '2');
+    expect(camelDtoEnvelope.decodePull(json).changes.single.pk, '2');
+  });
+
   test('camel DTO envelope writes foundry\'s push and presence bodies', () {
     expect(
       camelDtoEnvelope.encodePush(

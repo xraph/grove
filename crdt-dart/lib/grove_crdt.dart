@@ -28,7 +28,7 @@ export 'src/sync.dart';
 export 'src/sync_types.dart';
 export 'src/text.dart' hide mergeOriginFrags;
 export 'src/transport.dart';
-export 'src/types.dart';
+export 'src/types.dart' hide wireChanges;
 export 'src/undo.dart';
 export 'src/websocket.dart'
     show

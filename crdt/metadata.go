@@ -299,6 +299,9 @@ func (ms *MetadataStore) ReadState(ctx context.Context, table, pk string) (*Stat
 		if err != nil {
 			return nil, fmt.Errorf("crdt: unmarshal field state for %s: %w", row.FieldName, err)
 		}
+		if !ValidCRDTType(string(fs.Type)) {
+			continue // Older versions stored these, and nothing can merge one.
+		}
 
 		// Merge with existing field state (multiple nodes may have entries).
 		if existing, ok := state.Fields[row.FieldName]; ok {

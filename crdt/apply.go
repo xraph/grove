@@ -40,6 +40,9 @@ func ApplyChange(engine *MergeEngine, local *FieldState, c *ChangeRecord) (*Fiel
 	if engine == nil {
 		engine = NewMergeEngine()
 	}
+	if !ValidCRDTType(string(c.CRDTType)) {
+		return nil, fmt.Errorf("crdt: apply unknown type: %s", c.CRDTType)
+	}
 	if local != nil && local.Type != c.CRDTType {
 		return nil, fmt.Errorf("crdt: cannot apply %s change onto %s field", c.CRDTType, local.Type)
 	}
@@ -101,11 +104,8 @@ func ApplyChange(engine *MergeEngine, local *FieldState, c *ChangeRecord) (*Fiel
 		hlc, nodeID := pickNewer(local, c)
 		return &FieldState{Type: TypeText, HLC: hlc, NodeID: nodeID, TextState: txt}, nil
 
-	case TypeDocument:
+	default: // TypeDocument
 		return applyDocumentChange(engine, local, c)
-
-	default:
-		return nil, fmt.Errorf("crdt: apply unknown type: %s", c.CRDTType)
 	}
 }
 

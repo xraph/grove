@@ -862,9 +862,9 @@ final class WebSocketTransport implements StreamTransport, PresenceTransport {
     body: payload,
   );
 
-  StreamChange _changeEvent(Object? payload) {
-    final change = ChangeRecord.fromJson(payload);
-    return StreamChange(change);
+  StreamChange? _changeEvent(Object? payload) {
+    final change = wireChanges([payload]).firstOrNull;
+    return change == null ? null : StreamChange(change);
   }
 
   StreamChanges _changesEvent(Object? payload) {
@@ -873,8 +873,7 @@ final class WebSocketTransport implements StreamTransport, PresenceTransport {
         'expected a JSON array, got ${payload.runtimeType}',
       );
     }
-    final changes = [for (final c in payload) ChangeRecord.fromJson(c)];
-    return StreamChanges(changes);
+    return StreamChanges(wireChanges(payload));
   }
 
   void _reportMalformed(String what, Object error) {

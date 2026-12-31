@@ -254,7 +254,7 @@ func (s *Syncer) syncWithPeer(ctx context.Context, t Transport, peerID string) (
 			}
 			var outgoing []ChangeRecord
 			for _, change := range page.changes {
-				if change.NodeID != s.plugin.nodeID {
+				if change.NodeID != s.plugin.nodeID || change.unknownType() {
 					continue
 				}
 				processed := &change
@@ -350,6 +350,10 @@ func (s *Syncer) applyRemoteChange(ctx context.Context, batch *cursorBatch, chan
 			return err
 		}
 		return s.metadata.WriteTombstoneAt(ctx, change.Table, change.PK, change.HLC, change.NodeID, cursor)
+	}
+
+	if change.unknownType() {
+		return nil // An older server can hold one. It must not stop the sync.
 	}
 
 	// Read existing local state for this field.

@@ -114,7 +114,7 @@ func (ms *MetadataStore) ReadStateAt(ctx context.Context, table, pk string, at H
 		}
 
 		fs, err := rowFieldState(&row)
-		if err != nil || cursorAfter(fs.HLC, at) {
+		if err != nil || !ValidCRDTType(string(fs.Type)) || cursorAfter(fs.HLC, at) {
 			continue
 		}
 

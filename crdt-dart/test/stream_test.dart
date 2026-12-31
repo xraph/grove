@@ -251,6 +251,28 @@ void main() {
         expect(changesEvents.single.changes, hasLength(2));
       });
 
+      test(
+        'leaves out a change of an unknown type and keeps the rest',
+        () async {
+          final odd = {..._sampleChange(300), 'crdt_type': 'foo'};
+          final stream = _stream(
+            _chunks([
+              _sseEvent('change', odd),
+              _sseEvent('changes', [odd, _sampleChange(100)]),
+            ]),
+          );
+          final events = _collect(stream);
+          stream.connect();
+          await pumpEventQueue();
+          stream.disconnect();
+
+          expect(_of<StreamChange>(events), isEmpty);
+          expect(_of<StreamError>(events), isEmpty);
+          final kept = _of<StreamChanges>(events).single.changes.single;
+          expect(kept.hlc.ts, BigInt.from(100));
+        },
+      );
+
       test('ignores SSE comments (lines starting with :)', () async {
         final stream = _stream(_chunks([': keepalive\n\n']));
         final events = _collect(stream);

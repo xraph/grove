@@ -118,7 +118,7 @@ final class PullResponse {
     final m = wireObj(j);
     final latest = m['latest_hlc'];
     return PullResponse(
-      changes: wireList(m['changes'], ChangeRecord.fromJson),
+      changes: wireChanges(m['changes']),
       latestHlc: HLC.fromJson(latest),
       latestHlcExact: !(latest is Map && latest['ts'] is num),
     );

@@ -141,6 +141,12 @@ type ChangeRecord struct {
 	State *FieldState `json:"state,omitempty"`
 }
 
+// unknownType reports whether nothing can merge c, because this version does not
+// know its type or it has none. A record delete needs no type.
+func (c *ChangeRecord) unknownType() bool {
+	return !c.Tombstone && !ValidCRDTType(string(c.CRDTType))
+}
+
 // CounterDelta represents a single node's counter change.
 type CounterDelta struct {
 	Increment int64 `json:"inc"`

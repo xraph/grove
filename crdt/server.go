@@ -178,10 +178,13 @@ func (c *SyncController) readChangesWindow(ctx context.Context, tables []string,
 		if cutoff != nil && cursorAfter(cursors[i], *cutoff) {
 			continue
 		}
-		kept = append(kept, ch)
 		if cursorAfter(cursors[i], latest) {
 			latest = cursors[i]
 		}
+		if ch.unknownType() {
+			continue // Older versions stored these, and Dart clients fail on one.
+		}
+		kept = append(kept, ch)
 	}
 	c.plugin.cursors.observe(latest)
 	return kept, latest, nil
@@ -407,8 +410,8 @@ func (c *SyncController) HandlePush(ctx context.Context, req *PushRequest) (*Pus
 	// Run BeforeInboundChange for the whole batch before merging anything,
 	// so a hook rejection fails the push with nothing applied instead of
 	// after the earlier changes already merged. A nil result skips that
-	// change (it is filtered out and not counted in Merged). A malformed list
-	// op is refused here for the same reason, unless a merge plugin may still
+	// change (it is filtered out and not counted in Merged). What checkChange
+	// finds is refused here for the same reason, unless a merge plugin may still
 	// skip or replace it: then mergePushed checks it after the plugins ran.
 	type inboundChange struct {
 		index  int
@@ -428,7 +431,7 @@ func (c *SyncController) HandlePush(ctx context.Context, req *PushRequest) (*Pus
 			continue
 		}
 		if checkNow {
-			if err = checkListChange(processedChange); err != nil {
+			if err = checkChange(processedChange); err != nil {
 				return nil, &pushRejectedError{fmt.Errorf("crdt: change[%d]: %w", i, err)}
 			}
 		}
@@ -469,10 +472,14 @@ func (c *SyncController) HandlePush(ctx context.Context, req *PushRequest) (*Pus
 	}, nil
 }
 
-// checkListChange reports why a pushed list op can never be merged, or nil.
-// Full states pass: an older server may have stored a bad node, and refusing
-// the state would stop a peer from syncing the rest of the list.
-func checkListChange(c *ChangeRecord) error {
+// checkChange reports why a pushed change can never be merged, or nil: its type
+// is unknown, or it is a malformed list op. Full states of a known type pass: an
+// older server may have stored a bad node, and refusing the state would stop a
+// peer from syncing the rest of the list.
+func checkChange(c *ChangeRecord) error {
+	if c.unknownType() {
+		return fmt.Errorf("crdt: apply unknown type: %s", c.CRDTType)
+	}
 	if c.CRDTType != TypeList || c.State != nil || c.Tombstone {
 		return nil
 	}
@@ -628,7 +635,7 @@ func (c *SyncController) mergePushedLocked(ctx context.Context, batch *cursorBat
 	if interceptedRemote != remoteFS {
 		mergedFS, err = c.plugin.merge.MergeField(localFS, interceptedRemote)
 	} else {
-		if err = checkListChange(processedChange); err != nil {
+		if err = checkChange(processedChange); err != nil {
 			return false, nil, &pushRejectedError{err}
 		}
 		mergedFS, err = ApplyChange(c.plugin.merge, localFS, processedChange)
@@ -725,6 +732,10 @@ func (c *SyncController) StreamChangesSince(ctx context.Context, tables []string
 				}
 
 				if len(allChanges) == 0 {
+					// Rows that are never sent still move the window.
+					if cursorAfter(windowEnd, lastHLC) {
+						lastHLC = windowEnd
+					}
 					continue
 				}
 

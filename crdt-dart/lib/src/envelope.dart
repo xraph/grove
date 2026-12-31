@@ -105,7 +105,7 @@ final class CamelDtoEnvelope implements SyncEnvelope {
     final m = wireObj(json);
     final latest = m['latestHlc'];
     return PullResponse(
-      changes: wireList(m['changes'], ChangeRecord.fromJson),
+      changes: wireChanges(m['changes']),
       latestHlc: _readHlc(latest),
       latestHlcExact: !(latest is Map && latest['ts'] is num),
     );

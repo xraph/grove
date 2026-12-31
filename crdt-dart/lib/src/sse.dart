@@ -583,15 +583,15 @@ final class CrdtStream implements CrdtSubscription {
     try {
       switch (type) {
         case 'change':
-          final change = ChangeRecord.fromJson(jsonDecode(data));
+          final change = wireChanges([jsonDecode(data)]).firstOrNull;
+          if (change == null) return;
           _updateLastHlc(change.hlc);
           event = StreamChange(change);
         case 'changes':
           final decoded = jsonDecode(data);
-          final changes = [
-            for (final c in decoded is List ? decoded : _notAList(decoded))
-              ChangeRecord.fromJson(c),
-          ];
+          final changes = wireChanges(
+            decoded is List ? decoded : _notAList(decoded),
+          );
           for (final c in changes) {
             _updateLastHlc(c.hlc);
           }

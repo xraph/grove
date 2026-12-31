@@ -870,6 +870,15 @@ final class FieldState {
   }
 }
 
+/// The changes a server sent, without any of a type this version does not know.
+///
+/// Servers up to v1.10.6 store such a change and send it on, and one must not
+/// stop the rest from arriving.
+List<ChangeRecord> wireChanges(Object? j) => [
+  for (final c in wireList(j, wireObj))
+    if (CrdtType._isKnown(c['crdt_type'])) ChangeRecord.fromJson(c),
+];
+
 /// One change on the wire. Mirrors Go `crdt.ChangeRecord`.
 @immutable
 final class ChangeRecord {

@@ -843,6 +843,32 @@ void main() {
         },
       );
 
+      test(
+        'a change of an unknown type is left out, and the rest arrive',
+        () async {
+          final c = Connector();
+          final t = _transport(c);
+          final sub = t.subscribe(const StreamConfig(tables: ['docs']));
+          final events = _collect(sub);
+          sub.connect();
+          await pumpEventQueue();
+          final odd = {..._change('1'), 'crdt_type': 'foo'};
+          c.latest.serverSends({'type': 'change', 'payload': odd});
+          c.latest.serverSends({
+            'type': 'changes',
+            'payload': [odd, _change('2')],
+          });
+          await pumpEventQueue();
+          expect(_types(events), ['connected', 'changes']);
+          expect(
+            events.whereType<StreamChanges>().single.changes.single.pk,
+            '2',
+          );
+          sub.disconnect();
+          await t.close();
+        },
+      );
+
       test('a malformed frame is reported, not thrown, and later frames still '
           'arrive', () async {
         final c = Connector();
