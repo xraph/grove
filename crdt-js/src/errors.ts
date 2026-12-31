@@ -81,8 +81,9 @@ const PUSH_REJECTION_TEXT =
 
 /**
  * Whether a failed push was refused deterministically by the server.
- * Nothing from that push was merged, and resending the same changes gets
- * the same answer, so it must not be retried as is. Current Go servers
+ * Resending the same changes gets the same answer, so it must not be retried
+ * as is. Nothing from that push was merged, except that a server with a merge
+ * plugin may have merged the changes before a malformed list op. Current Go servers
  * answer with 422. Older ones answer 500 and WebSocket error frames carry
  * no status, so for those the Go error text decides.
  */

@@ -156,7 +156,7 @@ RgaNode _mergeNode(RgaNode existing, RgaNode incoming) {
       ? existing.nodeId == existing.id.node && _isPlaceholder(incoming)
       : existing.tombstone || !incoming.tombstone;
   if (known) return existing;
-  final base = placeholder ? incoming : existing;
+  final base = placeholder && !_isPlaceholder(incoming) ? incoming : existing;
   RgaNode copy(String nodeId) => RgaNode(
     id: base.id,
     nodeId: nodeId,
@@ -182,31 +182,36 @@ RgaListState mergeList(RgaListState local, RgaListState remote) {
 }
 
 /// The visible nodes in RGA order: a pre-order walk from the head, siblings
-/// newest first. Port of Go `sortedNodes`, without recursion, so a long
-/// parent chain cannot overflow the stack.
+/// newest first. A node that cannot be reached from the head, because its
+/// parent has not arrived or because it is its own ancestor, is left out. Port
+/// of Go `sortedNodes`.
 List<RgaNode> _walkList(RgaListState s) {
   if (s.nodes.isEmpty) return const [];
-  final children = <String, List<RgaNode>>{};
-  for (final node in s.nodes.values) {
-    (children[hlcString(node.parentId)] ??= <RgaNode>[]).add(node);
+  final children = <String, List<MapEntry<String, RgaNode>>>{};
+  for (final e in s.nodes.entries) {
+    (children[hlcString(e.value.parentId)] ??= []).add(e);
   }
   for (final c in children.values) {
-    c.sort((a, b) => b.id.compareTo(a.id));
+    // Only a malformed state has two nodes with one id, and those go by key.
+    c.sort((a, b) {
+      final order = b.value.id.compareTo(a.value.id);
+      return order != 0 ? order : compareGoStrings(a.key, b.key);
+    });
   }
   final out = <RgaNode>[];
-  // Two nodes stored under different keys can share an id, which would make
-  // a node its own descendant. Go's walk would never return; visit each node
-  // once.
-  final visited = HashSet<RgaNode>.identity();
-  final stack = <RgaNode>[
-    ...(children[hlcString(HLC.zero)] ?? const <RgaNode>[]).reversed,
-  ];
+  final stack = <RgaNode>[];
+  // Each group of siblings is taken out as it is entered, so a stored node
+  // that is its own ancestor cannot send the walk round again.
+  void enter(HLC parent) {
+    final siblings = children.remove(hlcString(parent));
+    if (siblings != null) stack.addAll(siblings.reversed.map((e) => e.value));
+  }
+
+  enter(HLC.zero);
   while (stack.isNotEmpty) {
     final node = stack.removeLast();
-    if (!visited.add(node)) continue;
     if (!node.tombstone) out.add(node);
-    final kids = children[hlcString(node.id)];
-    if (kids != null) stack.addAll(kids.reversed);
+    enter(node.id);
   }
   return out;
 }

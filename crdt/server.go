@@ -353,10 +353,12 @@ func applySyncFilter(changes []ChangeRecord, filter *SyncFilter) []ChangeRecord 
 }
 
 // ErrPushRejected marks a push the server refused deterministically: it
-// failed validation or a BeforeInboundChange hook rejected one of its
-// changes. Nothing from the push was merged, and sending the same changes
-// again gets the same answer, so clients should not retry it. Test for it
-// with errors.Is; the HTTP handlers answer it with 422.
+// failed validation, holds a malformed list op, or a BeforeInboundChange hook
+// rejected one of its changes. Nothing from the push was merged, with one
+// exception: when a plugin has a BeforeMerge, which every plugin that embeds
+// BaseCRDTPlugin does, the changes before a malformed list op were. Sending
+// the same changes again gets the same answer, so clients should not retry it.
+// Test for it with errors.Is; the HTTP handlers answer it with 422.
 var ErrPushRejected = errors.New("crdt: push rejected")
 
 // pushRejectedError keeps the original error text and makes errors.Is match
@@ -405,9 +407,16 @@ func (c *SyncController) HandlePush(ctx context.Context, req *PushRequest) (*Pus
 	// Run BeforeInboundChange for the whole batch before merging anything,
 	// so a hook rejection fails the push with nothing applied instead of
 	// after the earlier changes already merged. A nil result skips that
-	// change (it is filtered out and not counted in Merged).
-	processed := make([]*ChangeRecord, 0, len(req.Changes))
-	for _, change := range req.Changes {
+	// change (it is filtered out and not counted in Merged). A malformed list
+	// op is refused here for the same reason, unless a merge plugin may still
+	// skip or replace it: then mergePushed checks it after the plugins ran.
+	type inboundChange struct {
+		index  int
+		change *ChangeRecord
+	}
+	processed := make([]inboundChange, 0, len(req.Changes))
+	checkNow := !c.pluginChain.interceptsMerge()
+	for i, change := range req.Changes {
 		// Update our clock with each incoming change.
 		c.plugin.clock.Update(change.HLC)
 
@@ -415,16 +424,27 @@ func (c *SyncController) HandlePush(ctx context.Context, req *PushRequest) (*Pus
 		if err != nil {
 			return nil, &pushRejectedError{fmt.Errorf("crdt: inbound change hook: %w", err)}
 		}
-		if processedChange != nil {
-			processed = append(processed, processedChange)
+		if processedChange == nil {
+			continue
 		}
+		if checkNow {
+			if err = checkListChange(processedChange); err != nil {
+				return nil, &pushRejectedError{fmt.Errorf("crdt: change[%d]: %w", i, err)}
+			}
+		}
+		processed = append(processed, inboundChange{i, processedChange})
 	}
 
 	merged := 0
 	batch := c.plugin.newCursorBatch(c.metadata)
 
-	for _, processedChange := range processed {
+	for _, in := range processed {
+		processedChange := in.change
 		ok, err := c.mergePushed(ctx, batch, processedChange)
+		var rejected *pushRejectedError
+		if errors.As(err, &rejected) {
+			return nil, &pushRejectedError{fmt.Errorf("crdt: change[%d]: %w", in.index, rejected.err)}
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -447,6 +467,17 @@ func (c *SyncController) HandlePush(ctx context.Context, req *PushRequest) (*Pus
 		Merged:    merged,
 		LatestHLC: c.plugin.clock.Now(),
 	}, nil
+}
+
+// checkListChange reports why a pushed list op can never be merged, or nil.
+// Full states pass: an older server may have stored a bad node, and refusing
+// the state would stop a peer from syncing the rest of the list.
+func checkListChange(c *ChangeRecord) error {
+	if c.CRDTType != TypeList || c.State != nil || c.Tombstone {
+		return nil
+	}
+	_, err := listOpState(c)
+	return err
 }
 
 // mergePushed merges one pushed change into the shadow table. It reports
@@ -597,6 +628,9 @@ func (c *SyncController) mergePushedLocked(ctx context.Context, batch *cursorBat
 	if interceptedRemote != remoteFS {
 		mergedFS, err = c.plugin.merge.MergeField(localFS, interceptedRemote)
 	} else {
+		if err = checkListChange(processedChange); err != nil {
+			return false, nil, &pushRejectedError{err}
+		}
 		mergedFS, err = ApplyChange(c.plugin.merge, localFS, processedChange)
 	}
 	if err != nil {

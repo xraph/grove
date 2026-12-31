@@ -40,9 +40,23 @@ function isHeadRef(r: TextRef | undefined): boolean {
   return !r || isZeroHLC(r.origin);
 }
 
-function refKey(r: TextRef | undefined): string {
-  if (isHeadRef(r)) return "@head";
-  return textOriginKey(r!.origin) + "@" + r!.offset;
+/**
+ * The fragments of a stored text, by origin key. Go never sends a null
+ * fragment, an origin without fragments or a null frags map, but older
+ * servers do. Mirrors Go TextState.UnmarshalJSON.
+ */
+export function textEntries(state: TextState): [string, TextFragment[]][] {
+  return Object.entries(state.frags ?? {})
+    .map(([key, frags]): [string, TextFragment[]] => [key, (frags ?? []).filter((f) => f !== null)])
+    .filter(([, frags]) => frags.length > 0);
+}
+
+/** The fragments under one key, for an edit in place. */
+function fragsOf(state: TextState, key: string): TextFragment[] {
+  const frags = state.frags?.[key];
+  if (!frags) return [];
+  if (!frags.some((f) => f === null)) return frags;
+  return (state.frags[key] = frags.filter((f) => f !== null));
 }
 
 /** Rune-aware split (JS strings are UTF-16; Go offsets are runes). */
@@ -51,8 +65,7 @@ function runes(s: string): string[] {
 }
 
 function substringRunes(s: string, from: number, to: number): string {
-  const rs = runes(s);
-  return rs.slice(Math.max(0, from), Math.min(rs.length, to)).join("");
+  return runes(s).slice(Math.max(0, from), Math.max(0, to)).join("");
 }
 
 // --- Traversal ---
@@ -63,79 +76,94 @@ interface TextSeg {
   to: number;
 }
 
-/** Document-order traversal over all addresses (including tombstones). */
+/**
+ * Document-order traversal over all addresses (including tombstones).
+ *
+ * The walk keeps its own stack, because origins can be anchored in one another
+ * to any depth: two people typing in turn make one long chain.
+ */
 export function textWalk(state: TextState): TextSeg[] {
-  const children: Record<string, HLC[]> = {};
-  const heads: Record<string, boolean> = {};
+  const byKey = new Map(textEntries(state));
+  // Origins by where they are anchored, newest first: at the head, or after
+  // the character at an offset of another origin.
+  const roots: HLC[] = [];
+  const children = new Map<string, Map<number, HLC[]>>();
+  const heads: [string, HLC][] = [];
 
-  for (const [key, frags] of Object.entries(state.frags)) {
-    if (frags.length === 0 || frags[0].start !== 0) continue;
-    heads[key] = true;
-    const pk = refKey(frags[0].parent);
-    (children[pk] ??= []).push(frags[0].origin);
-  }
-  for (const pk of Object.keys(children)) {
-    children[pk].sort((a, b) => (hlcAfter(a, b) ? -1 : hlcAfter(b, a) ? 1 : 0));
+  for (const [key, [first]] of byKey) {
+    if (first.start !== 0) continue;
+    heads.push([key, first.origin]);
+    if (isHeadRef(first.parent)) {
+      roots.push(first.origin);
+      continue;
+    }
+    const { origin, offset } = first.parent!;
+    const parentKey = textOriginKey(origin);
+    let anchored = children.get(parentKey);
+    if (!anchored) children.set(parentKey, (anchored = new Map()));
+    const siblings = anchored.get(offset);
+    if (siblings) siblings.push(first.origin);
+    else anchored.set(offset, [first.origin]);
   }
 
   const segs: TextSeg[] = [];
-  const visited: Record<string, boolean> = {};
+  const visited = new Set<string>();
 
-  const emitRange = (f: TextFragment, from: number, to: number) => {
-    if (from < to) segs.push({ frag: f, from, to });
-  };
-
-  const emitOrigin = (origin: HLC) => {
+  /** An origin's ranges, and the origins anchored in them, in order. */
+  const expand = (origin: HLC): (TextSeg | HLC)[] => {
     const key = textOriginKey(origin);
-    if (visited[key]) return;
-    visited[key] = true;
+    if (visited.has(key)) return [];
+    visited.add(key);
 
-    const anchors: number[] = [];
-    const prefix = key + "@";
-    for (const pk of Object.keys(children)) {
-      if (pk.startsWith(prefix)) {
-        const off = Number(pk.slice(prefix.length));
-        if (Number.isFinite(off)) anchors.push(off);
-      }
-    }
-    anchors.sort((a, b) => a - b);
-
-    const emitChildren = (offset: number) => {
-      const kids = children[refKey({ origin, offset })] ?? [];
-      for (const child of kids) emitOrigin(child);
+    const steps: (TextSeg | HLC)[] = [];
+    const emitRange = (f: TextFragment, from: number, to: number) => {
+      if (from < to) steps.push({ frag: f, from, to });
     };
-
+    const anchored = [...(children.get(key) ?? [])].sort(([a], [b]) => a - b);
     let ai = 0;
-    for (const f of state.frags[key] ?? []) {
+    for (const f of byKey.get(key) ?? []) {
       let cur = f.start;
       const end = f.start + f.length;
-      while (ai < anchors.length && anchors[ai] < end) {
-        const k = anchors[ai];
-        if (k < cur) {
-          emitChildren(k);
-          ai++;
-          continue;
+      for (; ai < anchored.length && anchored[ai][0] < end; ai++) {
+        const [k, kids] = anchored[ai];
+        if (k >= cur) {
+          emitRange(f, cur - f.start, k + 1 - f.start);
+          cur = k + 1;
         }
-        emitRange(f, cur - f.start, k + 1 - f.start);
-        emitChildren(k);
-        cur = k + 1;
-        ai++;
+        // An anchor below cur is in a hole before this fragment: the anchor
+        // character hasn't arrived, so its children go where it will appear.
+        for (const kid of kids.sort(newestFirst)) steps.push(kid);
       }
       emitRange(f, cur - f.start, end - f.start);
     }
-    for (; ai < anchors.length; ai++) emitChildren(anchors[ai]);
+    // Children anchored past the current coverage.
+    for (; ai < anchored.length; ai++) {
+      for (const kid of anchored[ai][1].sort(newestFirst)) steps.push(kid);
+    }
+    return steps;
   };
 
-  for (const root of children["@head"] ?? []) emitOrigin(root);
+  const walkFrom = (origins: HLC[]) => {
+    const stack: (TextSeg | HLC)[] = origins.sort(newestFirst).reverse();
+    for (let step = stack.pop(); step; step = stack.pop()) {
+      if ("frag" in step) {
+        segs.push(step);
+        continue;
+      }
+      const steps = expand(step);
+      for (let i = steps.length - 1; i >= 0; i--) stack.push(steps[i]);
+    }
+  };
 
-  const orphans: HLC[] = [];
-  for (const [key, frags] of Object.entries(state.frags)) {
-    if (heads[key] && !visited[key]) orphans.push(frags[0].origin);
-  }
-  orphans.sort((a, b) => (hlcAfter(a, b) ? -1 : hlcAfter(b, a) ? 1 : 0));
-  for (const o of orphans) emitOrigin(o);
+  walkFrom(roots);
+  // Origins whose anchors are unreachable go last.
+  walkFrom(heads.filter(([key]) => !visited.has(key)).map(([, origin]) => origin));
 
   return segs;
+}
+
+function newestFirst(a: HLC, b: HLC): number {
+  return hlcAfter(a, b) ? -1 : hlcAfter(b, a) ? 1 : 0;
 }
 
 // --- Reads ---
@@ -167,23 +195,18 @@ export function textLength(state: TextState): number {
 function resolvedAttrs(
   attrs: Record<string, AttrState> | undefined
 ): Record<string, unknown> | undefined {
-  if (!attrs) return undefined;
-  let out: Record<string, unknown> | undefined;
-  for (const [k, a] of Object.entries(attrs)) {
-    if (a.value === null || a.value === undefined) continue;
-    (out ??= {})[k] = a.value;
-  }
-  return out;
+  const set = Object.entries(attrs ?? {}).filter(([, a]) => a.value !== null && a.value !== undefined);
+  return set.length > 0 ? Object.fromEntries(set.map(([k, a]) => [k, a.value])) : undefined;
 }
 
 function attrsEqual(
   a: Record<string, unknown> | undefined,
   b: Record<string, unknown> | undefined
 ): boolean {
-  const ka = Object.keys(a ?? {});
-  const kb = Object.keys(b ?? {});
-  if (ka.length !== kb.length) return false;
-  return ka.every((k) => JSON.stringify(a![k]) === JSON.stringify(b![k]));
+  const ea = Object.entries(a ?? {});
+  const mb = new Map(Object.entries(b ?? {}));
+  if (ea.length !== mb.size) return false;
+  return ea.every(([k, v]) => JSON.stringify(v) === JSON.stringify(mb.get(k)));
 }
 
 /** Quill-style attribute-run segments of the visible text. */
@@ -248,8 +271,8 @@ export function textIndexOf(state: TextState, ref: TextRef): number | null {
 // --- Mutation (op application) ---
 
 function coverage(state: TextState, key: string): number {
-  const frags = state.frags[key];
-  if (!frags || frags.length === 0) return 0;
+  const frags = fragsOf(state, key);
+  if (frags.length === 0) return 0;
   const last = frags[frags.length - 1];
   return last.start + last.length;
 }
@@ -261,10 +284,26 @@ function cloneAttrState(
   return { ...attrs };
 }
 
+/**
+ * `attrs` with each of `writes` that is newer. An attribute can have any name
+ * a peer chose, `constructor` and `__proto__` included, so names are looked up
+ * in a Map: a plain object finds what it inherits.
+ */
+function writeAttrs(
+  attrs: Record<string, AttrState> | undefined,
+  writes: [string, AttrState][]
+): Record<string, AttrState> {
+  const out = new Map(Object.entries(attrs ?? {}));
+  for (const [k, v] of writes) {
+    const existing = out.get(k);
+    if (!existing || hlcAfter(v.hlc, existing.hlc)) out.set(k, v);
+  }
+  return Object.fromEntries(out);
+}
+
 /** Ensure a fragment boundary exists at address `at` in the origin. */
 function splitAt(state: TextState, key: string, at: number): void {
-  const frags = state.frags[key];
-  if (!frags) return;
+  const frags = fragsOf(state, key);
   for (let i = 0; i < frags.length; i++) {
     const f = frags[i];
     if (at <= f.start || at >= f.start + f.length) continue;
@@ -295,7 +334,7 @@ function applySpans(
     const key = textOriginKey(span.origin);
     splitAt(state, key, span.start);
     splitAt(state, key, span.start + span.length);
-    for (const f of state.frags[key] ?? []) {
+    for (const f of fragsOf(state, key)) {
       if (f.start >= span.start && f.start + f.length <= span.start + span.length) {
         fn(f);
       }
@@ -314,19 +353,15 @@ export function applyTextOp(
   nodeID: string,
   clock: HLC
 ): void {
+  const attrs = Object.entries(op.attrs ?? {}).map(
+    ([k, value]): [string, AttrState] => [k, { value, hlc: clock, node_id: nodeID }]);
   switch (op.op) {
     case "insert": {
-      if (!op.content) return;
-      const origin = isZeroHLC(op.origin) ? clock : op.origin!;
+      const span = textInsertSpan(op, clock);
+      if (!span) return;
+      const { origin, start, length } = span;
       const key = textOriginKey(origin);
-      let start = 0;
-      let parent = op.ref;
-      if (op.ref && !isHeadRef(op.ref) && textOriginKey(op.ref.origin) === key) {
-        start = op.ref.offset + 1;
-        parent = undefined;
-      }
-      const length = runes(op.content).length;
-      const frags = (state.frags[key] ??= []);
+      const frags = fragsOf(state, key);
       // Idempotence: skip if any part of the range already exists.
       for (const f of frags) {
         if (f.start < start + length && start < f.start + f.length) return;
@@ -334,17 +369,12 @@ export function applyTextOp(
       const frag: TextFragment = {
         origin,
         start,
-        content: op.content,
+        content: op.content!,
         length,
       };
-      if (parent && !isHeadRef(parent)) frag.parent = parent;
-      else if (start === 0) frag.parent = parent ?? { origin: ZERO_HLC, offset: 0 };
-      if (op.attrs && Object.keys(op.attrs).length > 0) {
-        frag.attrs = {};
-        for (const [k, v] of Object.entries(op.attrs)) {
-          frag.attrs[k] = { value: v, hlc: clock, node_id: nodeID };
-        }
-      }
+      // Only the head fragment of an origin has a parent.
+      if (!continuesOrigin(op, origin)) frag.parent = op.ref ?? { origin: ZERO_HLC, offset: 0 };
+      if (attrs.length > 0) frag.attrs = writeAttrs(undefined, attrs);
       // Coalesce with the preceding tail fragment when storage-compatible.
       const last = frags[frags.length - 1];
       if (
@@ -362,6 +392,7 @@ export function applyTextOp(
       }
       frags.push(frag);
       frags.sort((a, b) => a.start - b.start);
+      (state.frags ??= {})[key] = frags;
       return;
     }
 
@@ -373,12 +404,7 @@ export function applyTextOp(
 
     case "format":
       applySpans(state, op.spans, (f) => {
-        f.attrs ??= {};
-        for (const [k, v] of Object.entries(op.attrs ?? {})) {
-          const existing = f.attrs[k];
-          if (existing && !hlcAfter(clock, existing.hlc)) continue;
-          f.attrs[k] = { value: v, hlc: clock, node_id: nodeID };
-        }
+        f.attrs = writeAttrs(f.attrs, attrs);
       });
       return;
 
@@ -407,14 +433,13 @@ export function applyTextOpTo(
 
 /** Shallow-clone a text state so mutating appliers cannot touch the input. */
 export function cloneTextState(state: TextState): TextState {
-  const frags: Record<string, TextFragment[]> = {};
-  for (const key of Object.keys(state.frags)) {
-    frags[key] = state.frags[key].map((f) => ({
-      ...f,
-      ...(f.attrs ? { attrs: { ...f.attrs } } : {}),
-    }));
-  }
-  return { frags };
+  return {
+    frags: Object.fromEntries(textEntries(state).map(([key, frags]) => [key, frags.map(cloneFrag)])),
+  };
+}
+
+function cloneFrag(f: TextFragment): TextFragment {
+  return { ...f, ...(f.attrs ? { attrs: { ...f.attrs } } : {}) };
 }
 
 // --- Local edit API (mutates state AND returns the wire op) ---
@@ -531,11 +556,16 @@ export function textFormat(
 export function textInsertSpan(op: TextOperation, clock: HLC): TextSpan | null {
   if (op.op !== "insert" || !op.content) return null;
   const origin = isZeroHLC(op.origin) ? clock : op.origin!;
-  let start = 0;
-  if (op.ref && !isHeadRef(op.ref) && textOriginKey(op.ref.origin) === textOriginKey(origin)) {
-    start = op.ref.offset + 1;
-  }
+  const start = continuesOrigin(op, origin) ? (op.ref?.offset ?? 0) + 1 : 0;
   return { origin, start, length: runes(op.content).length };
+}
+
+/**
+ * Whether an insert continues the origin its ref is in. As in Go, an insert
+ * at the head that has no clock does too: the zero clock is the head's own.
+ */
+function continuesOrigin(op: TextOperation, origin: HLC): boolean {
+  return textOriginKey(op.ref?.origin ?? ZERO_HLC) === textOriginKey(origin);
 }
 
 /** One document-order run of characters inside some spans. */
@@ -568,10 +598,8 @@ export function textSpanSegments(
       const from = Math.max(segStart, sp.start);
       const to = Math.min(segEnd, sp.start + sp.length);
       if (from >= to) continue;
-      const attrs: Record<string, unknown> = {};
-      for (const [k, a] of Object.entries(seg.frag.attrs ?? {})) {
-        attrs[k] = a.value ?? null;
-      }
+      const attrs = Object.fromEntries(
+        Object.entries(seg.frag.attrs ?? {}).map(([k, a]) => [k, a.value ?? null]));
       out.push({
         span: { origin: seg.frag.origin, start: from, length: to - from },
         content: substringRunes(seg.frag.content, from - seg.frag.start, to - seg.frag.start),
@@ -617,17 +645,12 @@ function combineFrags(a: TextFragment, b: TextFragment): TextFragment {
   out.tombstone = Boolean(a.tombstone || b.tombstone);
   if (!out.tombstone) delete out.tombstone;
   if (out.content === "") out.content = b.content;
-  if (!out.parent && b.parent) out.parent = b.parent;
+  if (isHeadRef(out.parent) && !isHeadRef(b.parent)) out.parent = b.parent;
   if (!a.attrs && !b.attrs) {
     delete out.attrs;
     return out;
   }
-  const attrs: Record<string, AttrState> = { ...(a.attrs ?? {}) };
-  for (const [k, v] of Object.entries(b.attrs ?? {})) {
-    const existing = attrs[k];
-    if (!existing || hlcAfter(v.hlc, existing.hlc)) attrs[k] = v;
-  }
-  out.attrs = attrs;
+  out.attrs = writeAttrs(a.attrs, Object.entries(b.attrs ?? {}));
   return out;
 }
 
@@ -635,8 +658,8 @@ function mergeOriginFrags(
   a: TextFragment[] | undefined,
   b: TextFragment[] | undefined
 ): TextFragment[] {
-  if (!a || a.length === 0) return (b ?? []).map((f) => subFragment(f, f.start, f.start + f.length));
-  if (!b || b.length === 0) return a.map((f) => subFragment(f, f.start, f.start + f.length));
+  if (!a) return b!.map(cloneFrag);
+  if (!b) return a.map(cloneFrag);
 
   const bounds = new Set<number>();
   for (const f of [...a, ...b]) {
@@ -667,12 +690,12 @@ export function mergeText(
 ): TextState {
   if (!local) return remote ?? newTextState();
   if (!remote) return local;
-  const merged = newTextState();
-  const keys = new Set([...Object.keys(local.frags), ...Object.keys(remote.frags)]);
-  for (const k of keys) {
-    merged.frags[k] = mergeOriginFrags(local.frags[k], remote.frags[k]);
-  }
-  return merged;
+  const l = new Map(textEntries(local));
+  const r = new Map(textEntries(remote));
+  const keys = new Set([...l.keys(), ...r.keys()]);
+  return {
+    frags: Object.fromEntries([...keys].map((k) => [k, mergeOriginFrags(l.get(k), r.get(k))])),
+  };
 }
 
 /** Capture a gap in [0, textLength]. Before sticks to its right neighbor;

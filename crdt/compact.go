@@ -44,11 +44,13 @@ func (l *RGAListState) Compact(before HLC) int {
 		// Recompute anchors each round: dropping a leaf may expose its parent.
 		hasChild := make(map[string]bool, len(l.Nodes))
 		for _, node := range l.Nodes {
-			hasChild[rgaNodeKey(node.ParentID)] = true
+			if node != nil {
+				hasChild[rgaNodeKey(node.ParentID)] = true
+			}
 		}
 		droppedThisRound := 0
 		for key, node := range l.Nodes {
-			if node.Tombstone && !hasChild[key] && before.After(node.ID) {
+			if node != nil && node.Tombstone && !hasChild[key] && before.After(node.ID) {
 				delete(l.Nodes, key)
 				droppedThisRound++
 			}
@@ -107,6 +109,7 @@ func (t *TextState) Compact(before HLC) int {
 	}
 	dropped := 0
 	for key, frags := range t.Frags {
+		frags = withoutNulls(frags)
 		changed := false
 		for _, f := range frags {
 			if f.Tombstone && f.Content != "" && before.After(f.Origin) {

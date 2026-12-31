@@ -32,7 +32,9 @@ sealed class PushRejection {
   String get kind;
 }
 
-/// Validation failed for the change at [index]; nothing was merged.
+/// Validation failed for the change at [index]. Nothing was merged, except that
+/// a server with a merge plugin may have merged the changes before a malformed
+/// list op.
 final class ValidationRejection extends PushRejection {
   /// Creates the rejection.
   const ValidationRejection(this.index, super.reason);

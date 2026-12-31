@@ -231,6 +231,19 @@ func (pc *PluginChain) Plugins() []CRDTPlugin {
 
 // --- Dispatch Methods ---
 
+// interceptsMerge reports whether a plugin may skip or replace a merge.
+func (pc *PluginChain) interceptsMerge() bool {
+	if pc == nil {
+		return false
+	}
+	for _, p := range pc.plugins {
+		if _, ok := p.(MergeInterceptor); ok {
+			return true
+		}
+	}
+	return false
+}
+
 // DispatchBeforeMerge calls BeforeMerge on all MergeInterceptor plugins.
 func (pc *PluginChain) DispatchBeforeMerge(ctx context.Context, ev *MergeEvent) (*FieldState, error) {
 	if pc == nil {

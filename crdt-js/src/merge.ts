@@ -18,7 +18,7 @@ import type {
 } from "./types.js";
 import { compareUTF8 } from "./utf8.js";
 export { compareUTF8 } from "./utf8.js";
-import { hlcAfter, hlcCompare, hlcIsZero, hlcString } from "./hlc.js";
+import { HLC_ZERO, hlcAfter, hlcCompare, hlcIsZero, hlcString } from "./hlc.js";
 import { mergeText, newTextState, applyTextOpTo, textValue } from "./text.js";
 import { withEntry, withAppended, withFlags } from "./immutable.js";
 
@@ -357,11 +357,54 @@ function mergeNode(existing: RGANode | undefined, incoming: RGANode): RGANode {
     ? existing.node_id === existing.id.node && isPlaceholder(incoming)
     : existing.tombstone || !incoming.tombstone;
   if (known) return existing;
-  const merged: RGANode = { ...(isPlaceholder(existing) ? incoming : existing) };
+  const merged: RGANode = { ...(isPlaceholder(existing) && !isPlaceholder(incoming) ? incoming : existing) };
   if (existing.tombstone || incoming.tombstone) merged.tombstone = true;
   // Older versions named the deleting node here; settle on one name.
   if (isPlaceholder(merged)) merged.node_id = merged.id.node;
   return merged;
+}
+
+/**
+ * The nodes of a stored list, each with its key. Go never sends a null node,
+ * a node with the zero id (the head's own, so nothing could delete it or
+ * follow it) or a null nodes map, but older servers do. Mirrors Go
+ * RGAListState.UnmarshalJSON.
+ */
+export function listEntries(state: RGAListState | undefined): [string, RGANode][] {
+  return Object.entries(state?.nodes ?? {}).filter(([, node]) => isUsable(node));
+}
+
+/** The node of a stored list under one key, if listEntries has it. */
+export function listNode(state: RGAListState | undefined, key: string): RGANode | undefined {
+  const node = state?.nodes?.[key];
+  return isUsable(node) ? node : undefined;
+}
+
+function isUsable(node: RGANode | null | undefined): boolean {
+  return !!node && !hlcIsZero(node.id);
+}
+
+/**
+ * The nodes a list op adds, or null for an op that Go's ApplyChange answers
+ * with an error: one that would create a node with the zero id, which is also
+ * the id of the list head, or a node that is its own parent, or a move whose
+ * new node would take the id it deletes. Mirrors Go listOpState.
+ */
+export function listOpNodes(change: ChangeRecord): RGANode[] | null {
+  const op = change.list_op;
+  const target = op?.node_id && !hlcIsZero(op.node_id) ? op.node_id : null;
+  if (op?.op === "delete") return target && [placeholderNode(target)];
+  if (op?.op !== "insert" && !(op?.op === "move" && target)) return null;
+
+  // A move deletes the old node and inserts the value again under the new
+  // parent, with the op's HLC as the new id. Go always sends an insert's
+  // node_id, zero when the op's own clock is the id.
+  const id = (op.op === "insert" && target) || change.hlc;
+  const parent = op.parent_id ?? HLC_ZERO;
+  if (hlcIsZero(id) || hlcKey(id) === hlcKey(parent)) return null;
+  if (op.op === "move" && hlcKey(id) === hlcKey(target!)) return null;
+  const node: RGANode = { id, node_id: change.node_id, parent_id: parent, value: op.value };
+  return op.op === "move" ? [placeholderNode(target!), node] : [node];
 }
 
 /**
@@ -375,55 +418,61 @@ export function mergeListState(
   if (!local) return remote ?? newRGAListState();
   if (!remote) return local;
 
-  const merged = newRGAListState();
-  for (const [key, node] of Object.entries(local.nodes)) {
-    merged.nodes[key] = { ...node };
-  }
-  for (const [key, node] of Object.entries(remote.nodes)) {
-    merged.nodes[key] = mergeNode(merged.nodes[key], node);
-  }
-  return merged;
+  // A Map, because a stored key may be a name that every object inherits.
+  const merged = new Map<string, RGANode>();
+  for (const [key, node] of listEntries(local)) merged.set(key, { ...node });
+  for (const [key, node] of listEntries(remote)) merged.set(key, mergeNode(merged.get(key), node));
+  return { nodes: Object.fromEntries(merged) };
 }
 
 /**
- * Ordered live nodes of an RGA list, tombstones skipped.
+ * Ordered live nodes of an RGA list, tombstones skipped. A node that cannot be
+ * reached from the head, because its parent has not arrived or because it is
+ * its own ancestor, is left out. Mirrors Go sortedNodes.
  *
  * Uses an explicit stack rather than recursion: sequential appends build a
  * LINEAR parent chain, so recursion depth equals list length and overflows
  * the stack in the low thousands.
  */
 function walkList(state: RGAListState): RGANode[] {
-  const nodes = Object.values(state.nodes);
-  if (nodes.length === 0) return [];
+  const entries = listEntries(state);
+  if (entries.length === 0) return [];
 
-  // Build children map: parent key → children.
-  const childrenMap = new Map<string, RGANode[]>();
-  for (const node of nodes) {
-    const pk = hlcKey(node.parent_id);
+  // Build children map: parent key → children, each with its own key.
+  const childrenMap = new Map<string, [string, RGANode][]>();
+  for (const entry of entries) {
+    const pk = hlcKey(entry[1].parent_id);
     let children = childrenMap.get(pk);
     if (!children) {
       children = [];
       childrenMap.set(pk, children);
     }
-    children.push(node);
+    children.push(entry);
   }
 
   // Sort each sibling group by HLC descending (RGA insert-right semantics).
+  // Only a malformed state has two nodes with one id, and those go by key.
   for (const children of childrenMap.values()) {
-    children.sort((a, b) => -hlcCompare(a.id, b.id));
+    children.sort(([ka, a], [kb, b]) => hlcCompare(b.id, a.id) || compareUTF8(ka, kb));
   }
 
   const out: RGANode[] = [];
   const stack: RGANode[] = [];
-  const roots = childrenMap.get(hlcKey({ ts: 0, c: 0, node: "" }));
-  // Push reversed so the first sibling pops first.
-  if (roots) for (let i = roots.length - 1; i >= 0; i--) stack.push(roots[i]);
-
+  // Each group of siblings is taken out as it is entered, so a stored node
+  // that is its own ancestor cannot send the walk round again.
+  const enter = (parent: HLC): void => {
+    const pk = hlcKey(parent);
+    const children = childrenMap.get(pk);
+    if (!children) return;
+    childrenMap.delete(pk);
+    // Push reversed so the first sibling pops first.
+    for (let i = children.length - 1; i >= 0; i--) stack.push(children[i][1]);
+  };
+  enter(HLC_ZERO);
   while (stack.length > 0) {
     const node = stack.pop()!;
     if (!node.tombstone) out.push(node);
-    const children = childrenMap.get(hlcKey(node.id));
-    if (children) for (let i = children.length - 1; i >= 0; i--) stack.push(children[i]);
+    enter(node.id);
   }
 
   return out;
@@ -686,7 +735,8 @@ function pickNewer(
 /**
  * Merge a ChangeRecord into existing FieldState.
  * Dispatches to the correct merge function based on CRDTType.
- * Mirrors Go crdt.ApplyChange.
+ * Mirrors Go crdt.ApplyChange, except that a list op Go refuses with an error
+ * leaves the field as it was, and gives an empty list when there was none.
  */
 export function mergeFieldState(
   local: FieldState | null,
@@ -784,34 +834,17 @@ export function mergeFieldState(
     }
 
     case "list": {
-      const localList = local?.list_state ?? newRGAListState();
+      const added = listOpNodes(change);
+      if (!added) {
+        return local ??
+          { type: "list", hlc: change.hlc, node_id: change.node_id, list_state: newRGAListState() };
+      }
+      const localList = local?.list_state?.nodes ? local.list_state : newRGAListState();
       let nodes = localList.nodes;
-
-      const put = (node: RGANode): void => {
+      for (const node of added) {
         const key = hlcKey(node.id);
-        const next = mergeNode(nodes[key], node);
+        const next = mergeNode(listNode({ nodes }, key), node);
         if (next !== nodes[key]) nodes = withEntry(nodes, key, next);
-      };
-
-      if (change.list_op) {
-        const op = change.list_op;
-        const inserted = (id: HLC): RGANode => ({
-          id,
-          node_id: change.node_id,
-          parent_id: op.parent_id ?? { ts: 0, c: 0, node: "" },
-          value: op.value,
-        });
-        if (op.op === "insert") {
-          // Go always sends node_id, zero when the op's own clock is the id.
-          put(inserted(op.node_id && !hlcIsZero(op.node_id) ? op.node_id : change.hlc));
-        } else if (op.op === "delete" && op.node_id) {
-          put(placeholderNode(op.node_id));
-        } else if (op.op === "move" && op.node_id) {
-          // Move = tombstone the old id + re-insert under the new parent
-          // with the op's HLC as the new id (matches Go).
-          put(placeholderNode(op.node_id));
-          put(inserted(change.hlc));
-        }
       }
 
       return {

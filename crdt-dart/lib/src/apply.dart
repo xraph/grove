@@ -64,7 +64,9 @@ FieldState _merge(FieldState? local, FieldState remote) {
 ///
 /// Throws a [CrdtApplyError], with Go's message text, where Go returns an
 /// error: a change type that differs from the field's, a missing payload, a
-/// malformed document change, or a text insert without content.
+/// malformed document change, a list delete or move without a node id, a move
+/// onto its own new id, a list node placed after itself, or a text insert
+/// without content.
 FieldState applyChange(FieldState? local, ChangeRecord c) {
   if (local != null && local.type != c.crdtType) {
     throw CrdtApplyError(
@@ -203,31 +205,43 @@ FieldState _setOpState(FieldState? local, ChangeRecord c, SetOperation op) {
 }
 
 /// The one-op remote RGA state for a list change. Port of Go `listOpState`.
+///
+/// Throws a [CrdtApplyError] for an op that would create a node with the zero
+/// id, which is also the id of the list head, or a node that is its own
+/// parent, and for a move whose new node would take the id it deletes.
 FieldState _listOpState(ChangeRecord c, ListOperation op) {
   final nodes = <String, RgaNode>{};
+  Never refuse(String why) =>
+      throw CrdtApplyError('crdt: list ${op.op.name} $why');
+  void insert(HLC id) {
+    if (id.isZero) refuse('missing hlc');
+    if (id == op.parentId) refuse('cannot follow itself');
+    nodes[hlcString(id)] = RgaNode(
+      id: id,
+      nodeId: c.nodeId,
+      parentId: op.parentId,
+      value: op.value ?? const JsonValue(null),
+    );
+  }
+
+  void remove() {
+    if (op.nodeId.isZero) refuse('missing node_id');
+    nodes[hlcString(op.nodeId)] = placeholderNode(op.nodeId);
+  }
+
   switch (op.op) {
     case ListOpType.insert:
-      final id = op.nodeId.isZero ? c.hlc : op.nodeId;
-      nodes[hlcString(id)] = RgaNode(
-        id: id,
-        nodeId: c.nodeId,
-        parentId: op.parentId,
-        value: op.value ?? const JsonValue(null),
-      );
+      insert(op.nodeId.isZero ? c.hlc : op.nodeId);
     case ListOpType.delete:
       // The tombstone is kept even when the insert has not arrived yet, and
       // mergeList gives it the late insert's position.
-      nodes[hlcString(op.nodeId)] = placeholderNode(op.nodeId);
+      remove();
     case ListOpType.move:
       // A move tombstones the old id and re-inserts the value under the new
       // parent, with the op's clock as the new id.
-      nodes[hlcString(op.nodeId)] = placeholderNode(op.nodeId);
-      nodes[hlcString(c.hlc)] = RgaNode(
-        id: c.hlc,
-        nodeId: c.nodeId,
-        parentId: op.parentId,
-        value: op.value ?? const JsonValue(null),
-      );
+      remove();
+      if (op.nodeId == c.hlc) refuse('cannot replace itself');
+      insert(c.hlc);
   }
   return listFieldState(RgaListState(nodes), c.hlc, c.nodeId);
 }

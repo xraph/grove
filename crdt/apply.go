@@ -19,7 +19,9 @@ import (
 //     exact when the op names Tags, otherwise every local tag older than the
 //     op's HLC, the legacy observed-remove approximation);
 //   - list changes fold ListOp (insert/delete/move); deletes for unseen node
-//     ids are kept as tombstones so late-arriving inserts stay deleted;
+//     ids are kept as tombstones so late-arriving inserts stay deleted. A
+//     delete or move without a node id, a move onto its own new id, and a
+//     node placed after itself are errors;
 //   - text changes fold TextOp (insert/delete/format);
 //   - lww and document changes fold Value (document values are {path, value}
 //     path writes, or path deletes when the record is tombstoned; a delete
@@ -76,9 +78,6 @@ func ApplyChange(engine *MergeEngine, local *FieldState, c *ChangeRecord) (*Fiel
 		return engine.MergeField(local, remote)
 
 	case TypeList:
-		if c.ListOp == nil {
-			return nil, fmt.Errorf("crdt: list change missing list_op")
-		}
 		remote, err := listOpState(c)
 		if err != nil {
 			return nil, err
@@ -182,41 +181,71 @@ func canonicalElementKey(raw json.RawMessage) (string, error) {
 	return marshalElement(v)
 }
 
-// listOpState builds the one-op remote RGA state for a list change.
+// listOpState builds the one-op remote RGA state for a list change. It refuses
+// an op that would create a node with the zero id, which is also the id of the
+// list head, or a node that is its own parent, and a move whose new node would
+// take the id it deletes.
 func listOpState(c *ChangeRecord) (*FieldState, error) {
+	op := c.ListOp
+	if op == nil {
+		return nil, fmt.Errorf("crdt: list change missing list_op")
+	}
 	remote := NewRGAListState()
-	switch c.ListOp.Op {
-	case ListOpInsert:
-		id := c.ListOp.NodeID
+	insert := func(id HLC) error {
 		if id.IsZero() {
-			id = c.HLC
+			return fmt.Errorf("crdt: list %s missing hlc", op.Op)
+		}
+		if id == op.ParentID {
+			return fmt.Errorf("crdt: list %s cannot follow itself", op.Op)
 		}
 		remote.Nodes[rgaNodeKey(id)] = &RGANode{
 			ID:       id,
 			NodeID:   c.NodeID,
-			ParentID: c.ListOp.ParentID,
-			Value:    c.ListOp.Value,
+			ParentID: op.ParentID,
+			Value:    op.Value,
 		}
+		return nil
+	}
+	remove := func() error {
+		if op.NodeID.IsZero() {
+			return fmt.Errorf("crdt: list %s missing node_id", op.Op)
+		}
+		remote.Nodes[rgaNodeKey(op.NodeID)] = rgaPlaceholder(op.NodeID)
+		return nil
+	}
+
+	var err error
+	switch op.Op {
+	case ListOpInsert:
+		id := op.NodeID
+		if id.IsZero() {
+			id = c.HLC
+		}
+		err = insert(id)
 
 	case ListOpDelete:
 		// Keep the tombstone even when the insert hasn't arrived yet.
 		// MergeList keeps the late insert deleted and takes its position,
 		// so items inserted after it stay where they belong.
-		remote.Nodes[rgaNodeKey(c.ListOp.NodeID)] = rgaPlaceholder(c.ListOp.NodeID)
+		err = remove()
 
 	case ListOpMove:
 		// Move = tombstone the old id + re-insert the value under the new
 		// parent with the op's HLC as the new id.
-		remote.Nodes[rgaNodeKey(c.ListOp.NodeID)] = rgaPlaceholder(c.ListOp.NodeID)
-		remote.Nodes[rgaNodeKey(c.HLC)] = &RGANode{
-			ID:       c.HLC,
-			NodeID:   c.NodeID,
-			ParentID: c.ListOp.ParentID,
-			Value:    c.ListOp.Value,
+		if err = remove(); err != nil {
+			break
 		}
+		if op.NodeID == c.HLC {
+			err = fmt.Errorf("crdt: list move cannot replace itself")
+			break
+		}
+		err = insert(c.HLC)
 
 	default:
-		return nil, fmt.Errorf("crdt: unknown list op %q", c.ListOp.Op)
+		err = fmt.Errorf("crdt: unknown list op %q", op.Op)
+	}
+	if err != nil {
+		return nil, err
 	}
 	return remote.ToFieldState(c.HLC, c.NodeID), nil
 }

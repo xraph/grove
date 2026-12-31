@@ -9,11 +9,12 @@
  */
 
 import type {
-  RGAListState, ORSetState, ORSetTag, TextState, TextFragment,
+  RGAListState, RGANode, ORSetState, ORSetTag, TextState, TextFragment,
   DocumentCRDTState, DocumentState, FieldState, HLC,
 } from "./types.js";
 import { hlcAfter, hlcIsZero, hlcString } from "./hlc.js";
-import { removedKey, tagRemoved } from "./merge.js";
+import { listEntries, removedKey, tagRemoved } from "./merge.js";
+import { textEntries } from "./text.js";
 
 /**
  * Drop tombstoned LEAF nodes older than the horizon, cascading until no
@@ -24,11 +25,11 @@ export function compactListState(
   state: RGAListState,
   before: HLC
 ): { state: RGAListState; dropped: number } {
-  if (hlcIsZero(before) || Object.keys(state.nodes).length === 0) {
+  if (hlcIsZero(before) || listEntries(state).length === 0) {
     return { state, dropped: 0 };
   }
 
-  let nodes = state.nodes;
+  let nodes: RGAListState["nodes"] = Object.fromEntries(listEntries(state));
   let dropped = 0;
 
   for (;;) {
@@ -38,18 +39,18 @@ export function compactListState(
       hasChild.add(hlcString(node.parent_id));
     }
 
-    const survivors: Record<string, typeof nodes[string]> = {};
+    const survivors: [string, RGANode][] = [];
     let droppedThisRound = 0;
     for (const [key, node] of Object.entries(nodes)) {
       if (node.tombstone && !hasChild.has(key) && hlcAfter(before, node.id)) {
         droppedThisRound++;
         continue;
       }
-      survivors[key] = node;
+      survivors.push([key, node]);
     }
 
     if (droppedThisRound === 0) break;
-    nodes = survivors;
+    nodes = Object.fromEntries(survivors);
     dropped += droppedThisRound;
   }
 
@@ -102,10 +103,10 @@ export function compactTextState(
 ): { state: TextState; dropped: number } {
   if (hlcIsZero(before)) return { state, dropped: 0 };
 
-  const frags: Record<string, TextFragment[]> = {};
+  const frags: [string, TextFragment[]][] = [];
   let dropped = 0;
 
-  for (const [key, list] of Object.entries(state.frags)) {
+  for (const [key, list] of textEntries(state)) {
     const skeletonized = list.map((f) => {
       if (f.tombstone && f.content !== "" && hlcAfter(before, f.origin)) {
         dropped++;
@@ -130,10 +131,10 @@ export function compactTextState(
       }
       out.push(f);
     }
-    frags[key] = out;
+    frags.push([key, out]);
   }
 
-  return dropped === 0 ? { state, dropped: 0 } : { state: { frags }, dropped };
+  return dropped === 0 ? { state, dropped: 0 } : { state: { frags: Object.fromEntries(frags) }, dropped };
 }
 
 /**

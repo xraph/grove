@@ -31,6 +31,27 @@ type RGAListState struct {
 	order []string `json:"-"`
 }
 
+// UnmarshalJSON implements json.Unmarshaler. Every state from a peer or from
+// the shadow table comes through here, so this is where nodes that nothing
+// can use are left behind: a null, and a node with the zero id. That id is the
+// head's own, so nothing could delete the node or follow it, and older clients
+// hang on it. A missing nodes map reads as an empty one.
+func (l *RGAListState) UnmarshalJSON(data []byte) error {
+	var raw struct {
+		Nodes map[string]*RGANode `json:"nodes"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	*l = *NewRGAListState()
+	for key, node := range raw.Nodes {
+		if node != nil && !node.ID.IsZero() {
+			l.Nodes[key] = node
+		}
+	}
+	return nil
+}
+
 // NewRGAListState creates an empty RGA list.
 func NewRGAListState() *RGAListState {
 	return &RGAListState{
@@ -56,6 +77,9 @@ func (l *RGAListState) Insert(value any, parentID HLC, nodeID string, clock HLC)
 		ParentID: parentID,
 		Value:    raw,
 	}
+	if l.Nodes == nil {
+		l.Nodes = make(map[string]*RGANode)
+	}
 	l.Nodes[rgaNodeKey(clock)] = node
 	l.order = nil // Invalidate cache.
 	return nil
@@ -65,7 +89,7 @@ func (l *RGAListState) Insert(value any, parentID HLC, nodeID string, clock HLC)
 // stays valid: tombstones remain traversal anchors and are filtered on read.
 func (l *RGAListState) Delete(id HLC) {
 	key := rgaNodeKey(id)
-	if node, ok := l.Nodes[key]; ok {
+	if node := l.Nodes[key]; node != nil {
 		node.Tombstone = true
 	}
 }
@@ -74,7 +98,7 @@ func (l *RGAListState) Delete(id HLC) {
 // Implemented as tombstone + re-insert with new ID.
 func (l *RGAListState) Move(id, newParentID HLC, nodeID string, clock HLC) {
 	key := rgaNodeKey(id)
-	if node, ok := l.Nodes[key]; ok {
+	if node := l.Nodes[key]; node != nil {
 		// Tombstone old position.
 		node.Tombstone = true
 		// Re-insert at new position with same value but new ID.
@@ -105,7 +129,7 @@ func (l *RGAListState) Elements() []json.RawMessage {
 func (l *RGAListState) Len() int {
 	count := 0
 	for _, node := range l.Nodes {
-		if !node.Tombstone {
+		if node != nil && !node.Tombstone {
 			count++
 		}
 	}
@@ -128,7 +152,9 @@ func (l *RGAListState) NodeIDs() []HLC {
 // sortedNodes returns all nodes sorted by the RGA ordering algorithm.
 // RGA ordering: nodes are sorted topologically by parent chains, with
 // siblings (same parent) sorted by HLC descending (newer inserts first
-// among concurrent operations at the same position).
+// among concurrent operations at the same position). A node that cannot be
+// reached from the head, because its parent has not arrived or because it is
+// its own ancestor, is left out.
 //
 // The traversal is cached in l.order (node keys) and reused until a
 // structural mutation (Insert/Move/merge) invalidates it — repeated reads
@@ -141,41 +167,62 @@ func (l *RGAListState) sortedNodes() []*RGANode {
 	if l.order != nil {
 		result := make([]*RGANode, 0, len(l.order))
 		for _, key := range l.order {
-			if node, ok := l.Nodes[key]; ok {
+			if node := l.Nodes[key]; node != nil {
 				result = append(result, node)
 			}
 		}
 		return result
 	}
 
-	// Build children map: parentKey → []*RGANode.
-	children := make(map[string][]*RGANode)
-	zeroKey := rgaNodeKey(HLC{})
-	for _, node := range l.Nodes {
+	// Group the nodes by parent, each with the key it is stored under.
+	type entry struct {
+		key  string
+		node *RGANode
+	}
+	children := make(map[string][]entry)
+	for key, node := range l.Nodes {
+		if node == nil {
+			continue // from Go code or another codec than JSON
+		}
 		parentKey := rgaNodeKey(node.ParentID)
-		children[parentKey] = append(children[parentKey], node)
+		children[parentKey] = append(children[parentKey], entry{key, node})
 	}
 
-	// Sort children at each level: higher HLC first (newer concurrent inserts appear first).
-	for key := range children {
-		c := children[key]
+	// Sort siblings: higher HLC first (newer concurrent inserts appear
+	// first). Only a malformed state has two nodes with one id, and those go
+	// by key.
+	for _, c := range children {
 		sort.Slice(c, func(i, j int) bool {
-			return c[i].ID.After(c[j].ID)
+			if order := c[i].node.ID.Compare(c[j].node.ID); order != 0 {
+				return order > 0
+			}
+			return c[i].key < c[j].key
 		})
 	}
 
-	// DFS traversal starting from root (zero parent).
+	// Depth-first from the head, on an explicit stack: running out of
+	// goroutine stack kills the process. Each group of siblings is taken out
+	// as it is entered, so a stored node that is its own ancestor cannot send
+	// the walk round again.
 	result := make([]*RGANode, 0, len(l.Nodes))
 	order := make([]string, 0, len(l.Nodes))
-	var dfs func(parentKey string)
-	dfs = func(parentKey string) {
-		for _, child := range children[parentKey] {
-			result = append(result, child)
-			order = append(order, rgaNodeKey(child.ID))
-			dfs(rgaNodeKey(child.ID))
+	var stack []entry
+	enter := func(parent HLC) {
+		parentKey := rgaNodeKey(parent)
+		siblings := children[parentKey]
+		delete(children, parentKey)
+		for i := len(siblings) - 1; i >= 0; i-- {
+			stack = append(stack, siblings[i])
 		}
 	}
-	dfs(zeroKey)
+	enter(HLC{})
+	for len(stack) > 0 {
+		next := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		result = append(result, next.node)
+		order = append(order, next.key)
+		enter(next.node.ID)
+	}
 	l.order = order
 
 	return result
@@ -211,16 +258,22 @@ func MergeList(local, remote *RGAListState) *RGAListState {
 
 	// Copy all local nodes.
 	for key, node := range local.Nodes {
+		if node == nil {
+			continue
+		}
 		cp := *node
 		merged.Nodes[key] = &cp
 	}
 
 	// Merge remote nodes.
 	for key, remoteNode := range remote.Nodes {
+		if remoteNode == nil {
+			continue
+		}
 		if localNode, exists := merged.Nodes[key]; exists {
 			// Both have the same node. Tombstone wins (if either is tombstoned).
 			tombstone := localNode.Tombstone || remoteNode.Tombstone
-			if localNode.isPlaceholder() {
+			if localNode.isPlaceholder() && !remoteNode.isPlaceholder() {
 				*localNode = *remoteNode
 			}
 			localNode.Tombstone = tombstone

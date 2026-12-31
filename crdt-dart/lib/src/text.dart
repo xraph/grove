@@ -116,9 +116,8 @@ String _substringRunes(String s, int from, int to) {
 
 /// Document-order traversal over all addresses, tombstones included.
 ///
-/// Iterative: an explicit stack stands in for the recursion Go and TypeScript
-/// use, so a long chain of origins each anchored in the previous one cannot
-/// overflow the call stack.
+/// Iterative, as in Go and TypeScript: an explicit stack, so a long chain of
+/// origins each anchored in the previous one cannot overflow the call stack.
 List<TextSeg> textWalk(TextState state) {
   // children: parent ref key -> child origins, newest first.
   final children = <String, List<HLC>>{};
@@ -463,9 +462,15 @@ void _applyInsert(TextState s, TextOperation op, String nodeId, HLC clock) {
       return;
     }
   }
-  frags
-    ..add(frag)
-    ..sort((a, b) => a.start.compareTo(b.start));
+  frags.add(frag);
+  // Stable, as in Go: List.sort is not, and a malformed state can have
+  // fragments that share a start.
+  final sorted = frags.indexed.toList()
+    ..sort((a, b) {
+      final byStart = a.$2.start.compareTo(b.$2.start);
+      return byStart != 0 ? byStart : a.$1.compareTo(b.$1);
+    });
+  frags.setAll(0, [for (final (_, f) in sorted) f]);
 }
 
 /// Folds [op] into a copy of [s] and returns the copy, leaving [s] untouched.

@@ -4,8 +4,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"reflect"
+	"slices"
 	"sort"
-	"strconv"
 	"strings"
 )
 
@@ -80,6 +80,36 @@ type TextState struct {
 	segs []textSeg
 }
 
+// UnmarshalJSON implements json.Unmarshaler. Every state from a peer or from
+// the shadow table comes through here, so this is where a null fragment is
+// left behind, and an origin with no fragments at all. Neither says anything,
+// and older clients fail on them. A missing frags map reads as an empty one.
+func (t *TextState) UnmarshalJSON(data []byte) error {
+	var raw struct {
+		Frags map[string][]*TextFragment `json:"frags"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	*t = *NewTextState()
+	for key, frags := range raw.Frags {
+		if frags = withoutNulls(frags); len(frags) > 0 {
+			t.Frags[key] = frags
+		}
+	}
+	return nil
+}
+
+// withoutNulls returns frags with any null left out. A state that did not
+// come through UnmarshalJSON, but from Go code or another codec, can still
+// hold one.
+func withoutNulls(frags []*TextFragment) []*TextFragment {
+	if !slices.Contains(frags, nil) {
+		return frags
+	}
+	return slices.DeleteFunc(slices.Clone(frags), func(f *TextFragment) bool { return f == nil })
+}
+
 // textSeg is one traversal step: the address range [from, to) of frag.
 type textSeg struct {
 	frag     *TextFragment
@@ -114,13 +144,6 @@ type TextOp struct {
 }
 
 func textOriginKey(h HLC) string { return h.String() }
-
-func textRefKey(r TextRef) string {
-	if r.IsHead() {
-		return "@head"
-	}
-	return textOriginKey(r.Origin) + "@" + strconv.Itoa(r.Offset)
-}
 
 // --- Local edit API (mutates state AND returns the wire op) ---
 
@@ -230,7 +253,8 @@ func (t *TextState) applyInsert(op *TextOp, nodeID string, clock HLC) error {
 
 	length := len([]rune(op.Content))
 	// Idempotence: skip if any part of [start, start+length) already exists.
-	for _, f := range t.Frags[key] {
+	frags := withoutNulls(t.Frags[key])
+	for _, f := range frags {
 		if f.Start < start+length && start < f.Start+f.Length {
 			return nil
 		}
@@ -250,7 +274,6 @@ func (t *TextState) applyInsert(op *TextOp, nodeID string, clock HLC) error {
 		}
 	}
 
-	frags := t.Frags[key]
 	// Coalesce with the preceding tail fragment when storage-compatible.
 	if n := len(frags); n > 0 && start > 0 {
 		tail := frags[n-1]
@@ -263,7 +286,10 @@ func (t *TextState) applyInsert(op *TextOp, nodeID string, clock HLC) error {
 		}
 	}
 	frags = append(frags, frag)
-	sort.Slice(frags, func(i, j int) bool { return frags[i].Start < frags[j].Start })
+	sort.SliceStable(frags, func(i, j int) bool { return frags[i].Start < frags[j].Start })
+	if t.Frags == nil {
+		t.Frags = make(map[string][]*TextFragment)
+	}
 	t.Frags[key] = frags
 	t.segs = nil
 	return nil
@@ -276,7 +302,7 @@ func (t *TextState) applySpans(spans []TextSpan, fn func(*TextFragment)) {
 		key := textOriginKey(span.Origin)
 		t.splitAt(key, span.Start)
 		t.splitAt(key, span.Start+span.Length)
-		for _, f := range t.Frags[key] {
+		for _, f := range withoutNulls(t.Frags[key]) {
 			if f.Start >= span.Start && f.Start+f.Length <= span.Start+span.Length {
 				fn(f)
 			}
@@ -287,7 +313,7 @@ func (t *TextState) applySpans(spans []TextSpan, fn func(*TextFragment)) {
 
 // splitAt ensures a fragment boundary exists at address `at` in the origin.
 func (t *TextState) splitAt(key string, at int) {
-	frags := t.Frags[key]
+	frags := withoutNulls(t.Frags[key])
 	for i, f := range frags {
 		if at <= f.Start || at >= f.Start+f.Length {
 			continue
@@ -296,9 +322,9 @@ func (t *TextState) splitAt(key string, at int) {
 		head := *f
 		tail := *f
 		if f.Content != "" {
-			runes := []rune(f.Content)
-			head.Content = string(runes[:cut])
-			tail.Content = string(runes[cut:])
+			// A malformed fragment can be longer than its content.
+			head.Content = substring(f.Content, 0, cut)
+			tail.Content = substring(f.Content, cut, f.Length)
 		}
 		head.Length = cut
 		tail.Length = f.Length - cut
@@ -328,7 +354,7 @@ func cloneAttrs(in map[string]AttrState) map[string]AttrState {
 
 // coverage returns the exclusive upper address bound stored for an origin.
 func (t *TextState) coverage(key string) int {
-	frags := t.Frags[key]
+	frags := withoutNulls(t.Frags[key])
 	if len(frags) == 0 {
 		return 0
 	}
@@ -345,38 +371,51 @@ func (t *TextState) walk() []textSeg {
 		return t.segs
 	}
 
-	// children: parent ref key → child origins, newest first.
-	children := make(map[string][]HLC)
-	heads := make(map[string]bool)
+	// Origins by where they are anchored, newest first: at the head, or after
+	// the character at an offset of another origin.
+	var roots []HLC
+	children := make(map[string]map[int][]HLC)
+	heads := make(map[string]HLC)
 	for key, frags := range t.Frags {
+		frags = withoutNulls(frags)
 		if len(frags) == 0 || frags[0].Start != 0 {
 			continue // origin's head hasn't arrived; unreachable for now
 		}
-		heads[key] = true
-		pk := textRefKey(frags[0].Parent)
-		children[pk] = append(children[pk], frags[0].Origin)
+		heads[key] = frags[0].Origin
+		parent := frags[0].Parent
+		if parent.IsHead() {
+			roots = append(roots, frags[0].Origin)
+			continue
+		}
+		pk := textOriginKey(parent.Origin)
+		if children[pk] == nil {
+			children[pk] = make(map[int][]HLC)
+		}
+		children[pk][parent.Offset] = append(children[pk][parent.Offset], frags[0].Origin)
 	}
-	for pk := range children {
-		c := children[pk]
-		sort.Slice(c, func(i, j int) bool { return c[i].After(c[j]) })
-		children[pk] = c
-	}
-
 	segs := make([]textSeg, 0, len(t.Frags)*2)
 	visited := make(map[string]bool, len(t.Frags))
 
-	var emitOrigin func(origin HLC)
+	// The walk keeps its own stack, because origins can be anchored in one
+	// another to any depth. A step is a range to emit or, with no frag, an
+	// origin to expand into its ranges and the origins anchored in them.
+	type step struct {
+		seg    textSeg
+		origin HLC
+	}
+	var stack, steps []step
 	emitRange := func(f *TextFragment, from, to int) {
 		if from < to {
-			segs = append(segs, textSeg{frag: f, from: from, to: to})
+			steps = append(steps, step{seg: textSeg{frag: f, from: from, to: to}})
 		}
 	}
-	emitChildren := func(origin HLC, offset int) {
-		for _, child := range children[textRefKey(TextRef{Origin: origin, Offset: offset})] {
-			emitOrigin(child)
+	emitOrigins := func(origins []HLC) {
+		sort.Slice(origins, func(i, j int) bool { return origins[i].After(origins[j]) })
+		for _, o := range origins {
+			steps = append(steps, step{origin: o})
 		}
 	}
-	emitOrigin = func(origin HLC) {
+	expand := func(origin HLC) {
 		key := textOriginKey(origin)
 		if visited[key] {
 			return
@@ -384,59 +423,66 @@ func (t *TextState) walk() []textSeg {
 		visited[key] = true
 
 		// Anchor offsets with children, ascending.
-		var anchors []int
-		prefix := key + "@"
-		for pk := range children {
-			if strings.HasPrefix(pk, prefix) {
-				if off, err := strconv.Atoi(pk[len(prefix):]); err == nil {
-					anchors = append(anchors, off)
-				}
-			}
+		anchored := children[key]
+		anchors := make([]int, 0, len(anchored))
+		for offset := range anchored {
+			anchors = append(anchors, offset)
 		}
 		sort.Ints(anchors)
 
 		ai := 0
-		for _, f := range t.Frags[key] {
+		for _, f := range withoutNulls(t.Frags[key]) {
 			cur := f.Start
 			end := f.Start + f.Length
 			for ai < len(anchors) && anchors[ai] < end {
 				k := anchors[ai]
-				if k < cur {
-					// Anchor in a hole before this fragment: the anchor
-					// character hasn't arrived; emit the children where it
-					// will appear.
-					emitChildren(origin, k)
-					ai++
-					continue
-				}
-				emitRange(f, cur-f.Start, k+1-f.Start)
-				emitChildren(origin, k)
-				cur = k + 1
 				ai++
+				if k >= cur {
+					emitRange(f, cur-f.Start, k+1-f.Start)
+					cur = k + 1
+				}
+				// An anchor below cur is in a hole before this fragment: the
+				// anchor character hasn't arrived, so its children go where
+				// it will appear.
+				emitOrigins(anchored[k])
 			}
 			emitRange(f, cur-f.Start, end-f.Start)
 		}
 		// Children anchored past current coverage.
 		for ; ai < len(anchors); ai++ {
-			emitChildren(origin, anchors[ai])
+			emitOrigins(anchored[anchors[ai]])
+		}
+	}
+	walkFrom := func(origins []HLC) {
+		emitOrigins(origins)
+		for {
+			for i := len(steps) - 1; i >= 0; i-- {
+				stack = append(stack, steps[i])
+			}
+			steps = steps[:0]
+			if len(stack) == 0 {
+				return
+			}
+			next := stack[len(stack)-1]
+			stack = stack[:len(stack)-1]
+			if next.seg.frag != nil {
+				segs = append(segs, next.seg)
+			} else {
+				expand(next.origin)
+			}
 		}
 	}
 
-	for _, root := range children["@head"] {
-		emitOrigin(root)
-	}
+	walkFrom(roots)
 	// Deterministic placement for origins whose anchors are unreachable
 	// (parent origin's head missing): append sorted newest-first.
 	var orphans []HLC
-	for key, frags := range t.Frags {
-		if heads[key] && !visited[key] {
-			orphans = append(orphans, frags[0].Origin)
+	for key, origin := range heads {
+		if !visited[key] {
+			orphans = append(orphans, origin)
 		}
 	}
-	sort.Slice(orphans, func(i, j int) bool { return orphans[i].After(orphans[j]) })
-	for _, o := range orphans {
-		emitOrigin(o)
-	}
+	walkFrom(orphans)
 
 	t.segs = segs
 	return segs
@@ -602,7 +648,11 @@ func mergeAdjacentSpans(spans []TextSpan) []TextSpan {
 }
 
 func substring(s string, from, to int) string {
-	runes := []rune(s)
+	return subRunes([]rune(s), from, to)
+}
+
+// subRunes returns the runes [from, to), cut at both ends of what there is.
+func subRunes(runes []rune, from, to int) string {
 	if from < 0 {
 		from = 0
 	}
@@ -663,7 +713,7 @@ func MergeText(local, remote *TextState) *TextState {
 		keys[k] = true
 	}
 	for k := range keys {
-		merged.Frags[k] = mergeOriginFrags(local.Frags[k], remote.Frags[k])
+		merged.Frags[k] = mergeOriginFrags(withoutNulls(local.Frags[k]), withoutNulls(remote.Frags[k]))
 	}
 	return merged
 }
@@ -736,32 +786,52 @@ func copyFrags(frags []*TextFragment) []*TextFragment {
 }
 
 // normalizeFrags splits copies of frags at every cut point, keyed by Start.
+// cuts is sorted and has both ends of every fragment. Where a malformed state
+// has fragments that overlap, the last one wins, so this goes backwards and
+// skips the pieces that are taken: a few fragments that cover everything would
+// otherwise cost the square of their number.
 func normalizeFrags(frags []*TextFragment, cuts []int) map[int]*TextFragment {
 	out := make(map[int]*TextFragment, len(frags))
-	for _, f := range frags {
-		start := f.Start
-		end := f.Start + f.Length
-		prev := start
-		for _, c := range cuts {
-			if c <= prev || c >= end {
-				continue
-			}
-			out[prev] = subFragment(f, prev, c)
-			prev = c
+
+	// free[i] leads to the first cut from i on that starts no piece yet.
+	free := make([]int, len(cuts)+1)
+	for i := range free {
+		free[i] = i
+	}
+	nextFree := func(i int) int {
+		for free[i] != i {
+			free[i] = free[free[i]]
+			i = free[i]
 		}
-		out[prev] = subFragment(f, prev, end)
+		return i
+	}
+
+	for k := len(frags) - 1; k >= 0; k-- {
+		f := frags[k]
+		end := f.Start + f.Length
+		first := sort.SearchInts(cuts, f.Start)
+		var runes []rune
+		for i := nextFree(first); i < len(cuts) && (i == first || cuts[i] < end); i = nextFree(i) {
+			to := end
+			if i+1 < len(cuts) && cuts[i+1] < end {
+				to = cuts[i+1]
+			}
+			if runes == nil {
+				runes = []rune(f.Content)
+			}
+			out[cuts[i]] = subFragment(f, runes, cuts[i], to)
+			free[i] = i + 1
+		}
 	}
 	return out
 }
 
-// subFragment copies the [from, to) address slice of f.
-func subFragment(f *TextFragment, from, to int) *TextFragment {
+// subFragment copies the [from, to) address slice of f, whose content is runes.
+func subFragment(f *TextFragment, runes []rune, from, to int) *TextFragment {
 	cp := *f
 	cp.Start = from
 	cp.Length = to - from
-	if f.Content != "" {
-		cp.Content = substring(f.Content, from-f.Start, to-f.Start)
-	}
+	cp.Content = subRunes(runes, from-f.Start, to-f.Start)
 	if from != f.Start {
 		cp.Parent = TextRef{}
 	}

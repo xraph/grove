@@ -439,12 +439,18 @@ final class TextState {
   };
 
   /// Decodes the Go wire form.
-  static TextState fromJson(Object? j) {
-    final m = wireObj(j);
-    return TextState(
-      wireMap(m['frags'], (v) => wireList(v, TextFragment.fromJson)),
-    );
-  }
+  ///
+  /// Leaves out what says nothing, as Go does: a null fragment, and an origin
+  /// with no fragments at all.
+  static TextState fromJson(Object? j) => TextState(
+    wireMap(
+      wireObj(j)['frags'],
+      (v) => wireList(
+        v,
+        (f) => f == null ? null : TextFragment.fromJson(f),
+      ).nonNulls.toList(),
+    )..removeWhere((_, frags) => frags.isEmpty),
+  );
 }
 
 /// A text edit. Mirrors Go `crdt.TextOp`.
@@ -630,8 +636,14 @@ final class RgaListState {
   };
 
   /// Decodes the Go wire form.
-  static RgaListState fromJson(Object? j) =>
-      RgaListState(wireMap(wireObj(j)['nodes'], RgaNode.fromJson));
+  ///
+  /// Leaves out what nothing can use, as Go does: a null, and a node with the
+  /// zero id. That id is the head's own, so nothing could delete the node or
+  /// follow it.
+  static RgaListState fromJson(Object? j) => RgaListState(
+    wireMap(wireObj(j)['nodes'], RgaNode.fromJson)
+      ..removeWhere((_, node) => node.id.isZero),
+  );
 }
 
 /// The state of a nested document CRDT. Mirrors Go `crdt.DocumentCRDTState`.

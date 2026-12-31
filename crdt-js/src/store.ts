@@ -31,6 +31,9 @@ import {
   counterValue,
   setElements,
   listElements,
+  listEntries,
+  listNode,
+  listOpNodes,
   listNodeIds,
   documentResolve,
   tagKey,
@@ -57,7 +60,7 @@ import { UndoManager } from "./undo.js";
 import type { UndoEntry } from "./undo.js";
 import { PluginManager } from "./plugin.js";
 import type { StorePlugin, WriteEvent, MergeEvent } from "./plugin.js";
-import { CRDTError, CRDTErrorCode } from "./errors.js";
+import { CRDTError, CRDTErrorCode, ValidationError } from "./errors.js";
 
 type Listener = () => void;
 
@@ -99,7 +102,7 @@ function normalizeHLCKeys(doc: DocumentState): void {
   for (const fs of Object.values(doc.fields)) {
     const nodes = fs.list_state?.nodes;
     if (!nodes) continue;
-    for (const [key, node] of Object.entries(nodes)) {
+    for (const [key, node] of listEntries(fs.list_state)) {
       const canonical = hlcString(node.id);
       if (key !== canonical) {
         delete nodes[key];
@@ -517,7 +520,7 @@ export class CRDTStore {
 
   /**
    * Insert a value into a list field. Returns the ChangeRecord for push.
-   * If afterId is provided, inserts after that node; otherwise appends to the end.
+   * If afterId is provided, inserts after that node; otherwise at the start of the list.
    */
   insertIntoList(
     table: string,
@@ -556,6 +559,8 @@ export class CRDTStore {
 
   /**
    * Delete a node from a list field by its node ID. Returns the ChangeRecord for push.
+   * Throws a ValidationError when there is no node ID: the server refuses that
+   * change, and refuses every other change pushed with it.
    */
   deleteFromList(
     table: string,
@@ -564,6 +569,9 @@ export class CRDTStore {
     nodeId: HLC
   ): ChangeRecord {
     this.assertPendingCapacity();
+    if (!nodeId || hlcIsZero(nodeId)) {
+      throw new ValidationError("crdt: list delete missing node_id", field);
+    }
     const hlc = this.clock.now();
     const change: ChangeRecord = {
       table,
@@ -1023,7 +1031,7 @@ export class CRDTStore {
           return [next({ crdt_type: "list", list_op: { op: "delete", node_id: id } })];
         }
         if (op.op === "delete" && op.node_id) {
-          const node = prev?.list_state?.nodes[hlcString(op.node_id)];
+          const node = listNode(prev?.list_state, hlcString(op.node_id));
           if (!node || node.tombstone) return [];
           // A list delete can't be revived, so put the value back as a new
           // node right after the deleted one, where it used to sit.
@@ -1072,7 +1080,8 @@ export class CRDTStore {
           const names = Object.keys(op.attrs ?? {});
           const runs = new Map<string, { attrs: Record<string, unknown>; spans: TextSpan[] }>();
           for (const seg of textSpanSegments(before, op.spans ?? [], false)) {
-            const attrs = Object.fromEntries(names.map((k) => [k, seg.attrs[k] ?? null]));
+            const had = new Map(Object.entries(seg.attrs));
+            const attrs = Object.fromEntries(names.map((k) => [k, had.get(k) ?? null]));
             const key = JSON.stringify(attrs);
             const run = runs.get(key) ?? { attrs, spans: [] };
             run.spans.push(seg.span);
@@ -1765,6 +1774,9 @@ export class CRDTStore {
       });
       return;
     }
+
+    // A list op that Go refuses must not leave an empty list behind either.
+    if (change.crdt_type === "list" && !change.state && !listOpNodes(change)) return;
 
     const existing = doc.fields[change.field] ?? null;
     this.setDocument(

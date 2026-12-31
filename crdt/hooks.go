@@ -202,7 +202,7 @@ func (p *Plugin) writeFieldStates(ctx context.Context, table, pk string, fields 
 				list = NewRGAListState()
 			}
 			elements := toSlice(value)
-			ids := list.NodeIDs()
+			ids, current := list.NodeIDs(), list.Elements()
 			// Preserve a common prefix so unchanged items retain their identities.
 			keep := 0
 			for keep < len(ids) && keep < len(elements) {
@@ -210,7 +210,7 @@ func (p *Plugin) writeFieldStates(ctx context.Context, table, pk string, fields 
 				if err != nil {
 					return fmt.Errorf("crdt: encode list element: %w", err)
 				}
-				if string(list.Nodes[rgaNodeKey(ids[keep])].Value) != string(raw) {
+				if string(current[keep]) != string(raw) {
 					break
 				}
 				keep++

@@ -697,7 +697,8 @@ final class CrdtStore {
     );
   }
 
-  /// Deletes the list node [nodeId].
+  /// Deletes the list node [nodeId]. Throws a [CrdtApplyError] when it is
+  /// zero: the server refuses that change.
   ChangeRecord? deleteFromList(
     String table,
     String pk,

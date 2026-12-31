@@ -595,20 +595,20 @@ function DocumentEditor({ docId }: { docId: string }) {
 
 ### List Mutations
 
-Operate on `crdt:list` fields with ordered insert, delete, and move:
+Operate on `crdt:list` fields with ordered insert and delete:
 
 ```typescript
-// Insert an item into a list at a position.
-store.insertIntoList("boards", "board-1", "tasks", "Buy groceries", { after: "task-2" });
-
 // Insert at the beginning of the list.
-store.insertIntoList("boards", "board-1", "tasks", "First task", { position: "start" });
+store.insertIntoList("boards", "board-1", "tasks", "First task");
 
-// Delete an item from a list by its node ID.
-store.deleteFromList("boards", "board-1", "tasks", "task-node-id");
+// Each item has a node ID, an HLC. These are in the same order as the items.
+const ids = store.getListNodeIds("boards", "board-1", "tasks");
 
-// Move an item to a new position.
-store.moveInList("boards", "board-1", "tasks", "task-node-id", { after: "task-5" });
+// Insert after an item.
+store.insertIntoList("boards", "board-1", "tasks", "Buy groceries", ids[0]);
+
+// Delete an item. Throws a ValidationError without a node ID.
+store.deleteFromList("boards", "board-1", "tasks", ids[0]);
 ```
 
 ### Document Mutations
