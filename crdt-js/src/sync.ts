@@ -126,8 +126,8 @@ export class SyncEngine {
           plugins.dispatchAfterPush({ pushed: toPush.length, changes: toPush });
         } catch (err) {
           if (!isPushRejection(err)) throw err;
-          // The server merged nothing from the batch. Find out which
-          // changes it refuses by pushing them one at a time.
+          // The server refused the batch. Find out which changes it
+          // refuses by pushing them one at a time.
           await this.isolateRejected(toPush, snapshot, report);
         }
       }
