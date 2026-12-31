@@ -90,7 +90,7 @@ func (ms *MetadataStore) ReadStateAt(ctx context.Context, table, pk string, at H
 	defer rows.Close()
 
 	state := NewState(table, pk)
-	engine := NewMergeEngine()
+	typed := make(typedFields)
 
 	for rows.Next() {
 		var row MetadataRow
@@ -114,21 +114,12 @@ func (ms *MetadataStore) ReadStateAt(ctx context.Context, table, pk string, at H
 		}
 
 		fs, err := rowFieldState(&row)
-		if err != nil || !ValidCRDTType(string(fs.Type)) || cursorAfter(fs.HLC, at) {
-			continue
-		}
-
-		if existing, ok := state.Fields[row.FieldName]; ok {
-			merged, mergeErr := engine.MergeField(existing, &fs)
-			if mergeErr == nil {
-				state.Fields[row.FieldName] = merged
-			}
-		} else {
-			fsCopy := fs
-			state.Fields[row.FieldName] = &fsCopy
+		if err != nil || cursorAfter(fs.HLC, at) || typed.add(row.FieldName, &fs) != nil {
+			continue // Leave out what cannot be read or merged.
 		}
 	}
 
+	state.Fields = typed.values()
 	return state, rows.Err()
 }
 

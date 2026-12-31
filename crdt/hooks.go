@@ -86,7 +86,8 @@ func (p *Plugin) BeforeQuery(_ context.Context, _ *hook.QueryContext) (*hook.Hoo
 
 // writeFieldStates writes CRDT metadata for each CRDT-tagged field.
 // When multiple fields are written, they are committed atomically if the
-// underlying executor supports transactions.
+// underlying executor supports transactions. A write continues from the field's
+// state of the model's own type, even if a peer gave it another one since.
 func (p *Plugin) writeFieldStates(ctx context.Context, table, pk string, fields map[string]CRDTType, data any, clock HLC) error {
 	values := extractFieldValues(data)
 
@@ -121,16 +122,14 @@ func (p *Plugin) writeFieldStates(ctx context.Context, table, pk string, fields 
 
 		case TypeCounter:
 			// For counters, read existing state and apply delta.
-			existing, err := p.metadata.ReadState(ctx, table, pk)
+			existing, err := p.metadata.readField(ctx, table, pk, fieldName, crdtType)
 			if err != nil {
 				return fmt.Errorf("crdt: read counter state: %w", err)
 			}
 
 			counter := NewPNCounterState()
 			if existing != nil {
-				if stored := CounterFromFieldState(existing.Fields[fieldName]); stored != nil {
-					counter = stored
-				}
+				counter = CounterFromFieldState(existing)
 			}
 
 			if hasValue {
@@ -151,16 +150,14 @@ func (p *Plugin) writeFieldStates(ctx context.Context, table, pk string, fields 
 
 		case TypeSet:
 			// For sets, read existing state and reconcile.
-			existing, err := p.metadata.ReadState(ctx, table, pk)
+			existing, err := p.metadata.readField(ctx, table, pk, fieldName, crdtType)
 			if err != nil {
 				return fmt.Errorf("crdt: read set state: %w", err)
 			}
 
 			set := NewORSetState()
 			if existing != nil {
-				if stored := SetFromFieldState(existing.Fields[fieldName]); stored != nil {
-					set = stored
-				}
+				set = SetFromFieldState(existing)
 			}
 
 			if hasValue {
@@ -190,16 +187,13 @@ func (p *Plugin) writeFieldStates(ctx context.Context, table, pk string, fields 
 			fs = set.ToFieldState(clock, p.nodeID)
 
 		case TypeList:
-			existing, err := p.metadata.ReadState(ctx, table, pk)
+			existing, err := p.metadata.readField(ctx, table, pk, fieldName, crdtType)
 			if err != nil {
 				return fmt.Errorf("crdt: read list state: %w", err)
 			}
 			list := NewRGAListState()
 			if existing != nil {
-				list = ListFromFieldState(existing.Fields[fieldName])
-			}
-			if list == nil {
-				list = NewRGAListState()
+				list = ListFromFieldState(existing)
 			}
 			elements := toSlice(value)
 			ids, current := list.NodeIDs(), list.Elements()
@@ -252,18 +246,14 @@ func (p *Plugin) writeFieldStates(ctx context.Context, table, pk string, fields 
 		case TypeText:
 			// For text, read existing state and reconcile the whole-string
 			// write into minimal insert/delete ops (prefix/suffix diff).
-			existing, err := p.metadata.ReadState(ctx, table, pk)
+			existing, err := p.metadata.readField(ctx, table, pk, fieldName, crdtType)
 			if err != nil {
 				return fmt.Errorf("crdt: read text state: %w", err)
 			}
 
 			txt := NewTextState()
 			if existing != nil {
-				if existingFS, ok := existing.Fields[fieldName]; ok {
-					if reconstructed := TextFromFieldState(existingFS); reconstructed != nil {
-						txt = reconstructed
-					}
-				}
+				txt = TextFromFieldState(existing)
 			}
 
 			if hasValue {

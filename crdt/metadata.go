@@ -257,8 +257,89 @@ func (ms *MetadataStore) readTombstone(ctx context.Context, table, pk string) (b
 	return deleted, latest, nil
 }
 
-// ReadState reads the full CRDT state for a record from the shadow table.
+// typedFields holds a record's stored fields, with one state for each type a
+// field was written with. That is one, unless a peer and this server's own
+// model disagree about the type.
+type typedFields map[string][]*FieldState
+
+// addRow merges a stored row into the state of its own type.
+func (t typedFields) addRow(row *MetadataRow) error {
+	fs, err := rowFieldState(row)
+	if err != nil {
+		return err
+	}
+	return t.add(row.FieldName, &fs)
+}
+
+func (t typedFields) add(name string, fs *FieldState) error {
+	if !ValidCRDTType(string(fs.Type)) {
+		return nil // Older versions stored these, and nothing can merge one.
+	}
+	for i, stored := range t[name] {
+		if stored.Type != fs.Type {
+			continue
+		}
+		merged, err := NewMergeEngine().MergeField(stored, fs)
+		if err != nil {
+			return err
+		}
+		t[name][i] = merged
+		return nil
+	}
+	t[name] = append(t[name], fs)
+	return nil
+}
+
+// value returns the state that is the field's value, or nil: the newest one.
+// Failing here would lock every field of the record.
+func (t typedFields) value(name string) *FieldState {
+	var newest *FieldState
+	for _, fs := range t[name] {
+		if newest == nil || fs.HLC.After(newest.HLC) || fs.HLC == newest.HLC && fs.Type > newest.Type {
+			newest = fs
+		}
+	}
+	return newest
+}
+
+// ofType returns the field's state of one type, or nil.
+func (t typedFields) ofType(name string, typ CRDTType) *FieldState {
+	for _, fs := range t[name] {
+		if fs.Type == typ {
+			return fs
+		}
+	}
+	return nil
+}
+
+// values returns every field's value.
+func (t typedFields) values() map[string]*FieldState {
+	fields := make(map[string]*FieldState, len(t))
+	for name := range t {
+		fields[name] = t.value(name)
+	}
+	return fields
+}
+
+// ReadState reads the full CRDT state for a record from the shadow table. A
+// field stored with several types has the state of the newest one.
 func (ms *MetadataStore) ReadState(ctx context.Context, table, pk string) (*State, error) {
+	state, typed, err := ms.readTyped(ctx, table, pk)
+	if err != nil {
+		return nil, err
+	}
+	state.Fields = typed.values()
+	return state, nil
+}
+
+// readField returns a field's state of one type, or nil.
+func (ms *MetadataStore) readField(ctx context.Context, table, pk, field string, typ CRDTType) (*FieldState, error) {
+	_, typed, err := ms.readTyped(ctx, table, pk)
+	return typed.ofType(field, typ), err
+}
+
+// readTyped reads a record's tombstone and its fields by type.
+func (ms *MetadataStore) readTyped(ctx context.Context, table, pk string) (*State, typedFields, error) {
 	shadowTable := ShadowTableName(table)
 
 	query := fmt.Sprintf(
@@ -269,11 +350,12 @@ func (ms *MetadataStore) ReadState(ctx context.Context, table, pk string) (*Stat
 
 	rows, err := ms.executor.QueryContext(ctx, query, pk)
 	if err != nil {
-		return nil, fmt.Errorf("crdt: read state: %w", err)
+		return nil, nil, fmt.Errorf("crdt: read state: %w", err)
 	}
 	defer rows.Close()
 
 	state := NewState(table, pk)
+	typed := make(typedFields)
 
 	for rows.Next() {
 		var row MetadataRow
@@ -281,7 +363,7 @@ func (ms *MetadataStore) ReadState(ctx context.Context, table, pk string) (*Stat
 			&row.PKHash, &row.FieldName, &row.HLCTS, &row.HLCCount,
 			&row.NodeID, &row.Tombstone, &row.CRDTState,
 		); err != nil {
-			return nil, fmt.Errorf("crdt: scan row: %w", err)
+			return nil, nil, fmt.Errorf("crdt: scan row: %w", err)
 		}
 
 		if row.FieldName == "_tombstone" && row.Tombstone {
@@ -295,33 +377,16 @@ func (ms *MetadataStore) ReadState(ctx context.Context, table, pk string) (*Stat
 			continue
 		}
 
-		fs, err := rowFieldState(&row)
-		if err != nil {
-			return nil, fmt.Errorf("crdt: unmarshal field state for %s: %w", row.FieldName, err)
-		}
-		if !ValidCRDTType(string(fs.Type)) {
-			continue // Older versions stored these, and nothing can merge one.
-		}
-
-		// Merge with existing field state (multiple nodes may have entries).
-		if existing, ok := state.Fields[row.FieldName]; ok {
-			engine := NewMergeEngine()
-			merged, err := engine.MergeField(existing, &fs)
-			if err != nil {
-				return nil, fmt.Errorf("crdt: merge field %s: %w", row.FieldName, err)
-			}
-			state.Fields[row.FieldName] = merged
-		} else {
-			fsCopy := fs
-			state.Fields[row.FieldName] = &fsCopy
+		if err := typed.addRow(&row); err != nil {
+			return nil, nil, fmt.Errorf("crdt: unmarshal field state for %s: %w", row.FieldName, err)
 		}
 	}
 
 	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("crdt: iterate rows: %w", err)
+		return nil, nil, fmt.Errorf("crdt: iterate rows: %w", err)
 	}
 
-	return state, nil
+	return state, typed, nil
 }
 
 // DefaultChangesLimit is the maximum number of change records returned by

@@ -48,6 +48,7 @@ type mockRows struct {
 	index   int
 	closed  bool
 	scanErr error
+	err     error
 }
 
 type mockRow struct {
@@ -86,7 +87,7 @@ func (r *mockRows) Scan(dest ...any) error {
 }
 
 func (r *mockRows) Close() error { r.closed = true; return nil }
-func (r *mockRows) Err() error   { return nil }
+func (r *mockRows) Err() error   { return r.err }
 
 // --- Helper to create a test plugin ---
 

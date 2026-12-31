@@ -316,6 +316,16 @@ func TestOwnWrite_AfterAPushOfAnotherType(t *testing.T) {
 			assert.NotPanics(t, func() {
 				assert.NoError(t, write(plugin, own, ours, 2, "server"), "%s onto %s", own, pushed)
 			}, "%s onto %s", own, pushed)
+
+			// The record still works: this field, and the others beside it.
+			state, err := plugin.metadata.ReadState(t.Context(), "t", "1")
+			require.NoError(t, err, "%s onto %s", own, pushed)
+			assert.Equal(t, own, state.Fields["f"].Type)
+			require.NoError(t, write(plugin, own, ours, 3, "server"), "%s onto %s", own, pushed)
+			good := orderChange(TypeLWW, 4, "a")
+			good.Field, good.Value = "g", json.RawMessage(`1`)
+			_, err = NewSyncController(plugin).HandlePush(t.Context(), &PushRequest{NodeID: "a", Changes: []ChangeRecord{good}})
+			require.NoError(t, err, "%s onto %s", own, pushed)
 		}
 	}
 }

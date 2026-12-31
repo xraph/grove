@@ -357,14 +357,18 @@ func (s *Syncer) applyRemoteChange(ctx context.Context, batch *cursorBatch, chan
 	}
 
 	// Read existing local state for this field.
-	localState, err := s.metadata.ReadState(ctx, change.Table, change.PK)
+	_, typed, err := s.metadata.readTyped(ctx, change.Table, change.PK)
 	if err != nil {
 		return err
 	}
-
-	var localFS *FieldState
-	if localState != nil {
-		localFS = localState.Fields[change.Field]
+	localFS := typed.value(change.Field)
+	if localFS != nil && localFS.Type != change.CRDTType {
+		// The peer has the field with another type. An error would stop every
+		// change after this one, so the newest type wins, as in ReadState.
+		if !change.HLC.After(localFS.HLC) {
+			return nil
+		}
+		localFS = typed.ofType(change.Field, change.CRDTType)
 	}
 
 	// Canonical op application: honors every type-specific payload

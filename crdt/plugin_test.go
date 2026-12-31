@@ -565,6 +565,12 @@ func TestMetadataStore_ReadErrors(t *testing.T) {
 	_, err = scanFails.ReadChangesSince(ctx, "notes", HLC{})
 	require.ErrorIs(t, err, scanErr)
 
+	cutShort := NewMetadataStore(&mockExecutor{queryFn: func(context.Context, string, ...any) (Rows, error) {
+		return &mockRows{err: boom}, nil
+	}})
+	_, err = cutShort.ReadState(ctx, "notes", "r")
+	require.ErrorIs(t, err, boom)
+
 	badState := NewMetadataStore(&mockExecutor{queryFn: func(context.Context, string, ...any) (Rows, error) {
 		return &mockRows{rows: []mockRow{{pkHash: "r", fieldName: "title", nodeID: "a", crdtState: json.RawMessage(`{not json`)}}}, nil
 	}})

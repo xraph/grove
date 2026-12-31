@@ -151,18 +151,15 @@ func (w *windowReads) QueryContext(ctx context.Context, query string, args ...an
 	return w.memShadow.QueryContext(ctx, query, args...)
 }
 
-// upstreamWithUnknownType answers like an older server that stored one.
-type upstreamWithUnknownType struct{ pushed []ChangeRecord }
+// cannedPeer answers every pull with the same changes and keeps what it is sent.
+type cannedPeer struct{ changes, pushed []ChangeRecord }
 
-func (*upstreamWithUnknownType) Pull(context.Context, *PullRequest) (*PullResponse, error) {
-	return &PullResponse{
-		Changes:   []ChangeRecord{unknownTypeChange("foo"), unknownTypeChange(""), goodChange(6, "b", "g")},
-		LatestHLC: applyHLC(6, "b"),
-	}, nil
+func (p *cannedPeer) Pull(context.Context, *PullRequest) (*PullResponse, error) {
+	return &PullResponse{Changes: p.changes, LatestHLC: p.changes[len(p.changes)-1].HLC}, nil
 }
 
-func (u *upstreamWithUnknownType) Push(_ context.Context, req *PushRequest) (*PushResponse, error) {
-	u.pushed = append(u.pushed, req.Changes...)
+func (p *cannedPeer) Push(_ context.Context, req *PushRequest) (*PushResponse, error) {
+	p.pushed = append(p.pushed, req.Changes...)
 	return &PushResponse{Merged: len(req.Changes)}, nil
 }
 
@@ -174,7 +171,7 @@ func TestUnknownType_DoesNotStopASyncer(t *testing.T) {
 	require.NoError(t, plugin.writeFieldStates(ctx, "t", "1",
 		map[string]CRDTType{"h": TypeLWW}, map[string]any{"h": "own"}, applyHLC(7, "server")))
 
-	up := &upstreamWithUnknownType{}
+	up := &cannedPeer{changes: []ChangeRecord{unknownTypeChange("foo"), unknownTypeChange(""), goodChange(6, "b", "g")}}
 	_, err := NewSyncer(plugin, WithTransport(up), WithSyncTables("t")).Sync(ctx)
 	require.NoError(t, err)
 
