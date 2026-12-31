@@ -61,10 +61,24 @@ func shallowValue(raw json.RawMessage) json.RawMessage {
 
 func pathTooLong(path string) bool { return strings.Count(path, ".") >= maxPathParts }
 
-// depthErrorStatus is the HTTP status for an error: 422 when a value was too
-// deep, which no retry changes, and other when it was something else.
-func depthErrorStatus(err error, other int) int {
-	if errors.Is(err, errTooDeep) {
+var errNotJSON = errors.New("crdt: value is not JSON")
+
+// checkJSON reports presence data or room metadata that no answer could carry.
+// The error matches ErrPushRejected, as no retry changes it.
+func checkJSON(raw json.RawMessage) error {
+	switch {
+	case tooDeep(raw):
+		return &pushRejectedError{errTooDeep}
+	case len(raw) > 0 && !json.Valid(raw):
+		return &pushRejectedError{errNotJSON}
+	}
+	return nil
+}
+
+// refusedStatus is the HTTP status for an error: 422 when the server refused
+// what it was sent, and other when it was something else.
+func refusedStatus(err error, other int) int {
+	if errors.Is(err, ErrPushRejected) {
 		return http.StatusUnprocessableEntity
 	}
 	return other

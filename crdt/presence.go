@@ -50,10 +50,12 @@ func NewPresenceManager(ttl time.Duration, onChange func(PresenceEvent), logger 
 
 // Update upserts a presence entry for the given node and topic. Returns
 // the resulting event ("join" for new entries, "update" for existing). Data
-// that nests more than 500 levels deep is stored as null, because it would
-// keep everybody from reading the topic.
+// that is not JSON or nests more than 500 levels deep is stored as null,
+// because it would keep everybody from reading the topic.
 func (pm *PresenceManager) Update(update PresenceUpdate) PresenceEvent {
-	update.Data = shallowValue(update.Data)
+	if checkJSON(update.Data) != nil {
+		update.Data = json.RawMessage("null")
+	}
 	pm.mu.Lock()
 	event := pm.updateLocked(update)
 	pm.mu.Unlock()
@@ -113,6 +115,9 @@ func (pm *PresenceManager) patch(update PresenceUpdate) (PresenceEvent, error) {
 }
 
 func (pm *PresenceManager) updateLocked(update PresenceUpdate) PresenceEvent {
+	if len(update.Data) == 0 {
+		update.Data = nil // Only nil is sent as null, empty data is no JSON.
+	}
 	now := time.Now()
 	topic := update.Topic
 	nodeID := update.NodeID

@@ -184,9 +184,9 @@ func (rm *RoomManager) CreateRoom(ctx context.Context, id, roomType string, opts
 		opt(room)
 	}
 
-	if tooDeep(room.Metadata) {
+	if err := checkJSON(room.Metadata); err != nil {
 		rm.mu.Unlock()
-		return nil, errTooDeep
+		return nil, err
 	}
 	if rm.validation != nil {
 		if err := rm.validation.ValidateRoomMetadata(room.Metadata); err != nil {
@@ -276,8 +276,8 @@ func (rm *RoomManager) JoinRoom(ctx context.Context, roomID, nodeID string, data
 			return err
 		}
 	}
-	if tooDeep(data) {
-		return errTooDeep
+	if err := checkJSON(data); err != nil {
+		return err
 	}
 	rm.mu.Lock()
 
@@ -404,9 +404,12 @@ func (rm *RoomManager) SetRoomMetadata(roomID string, metadata any) error {
 		return fmt.Errorf("crdt: room %s not found", roomID)
 	}
 
-	raw, err := marshalValue(metadata)
+	raw, err := json.Marshal(metadata)
 	if err != nil {
 		return fmt.Errorf("crdt: marshal metadata: %w", err)
+	}
+	if err := checkJSON(raw); err != nil {
+		return err
 	}
 	if rm.validation != nil {
 		if err := rm.validation.ValidateRoomMetadata(raw); err != nil {
@@ -549,7 +552,7 @@ func RoomHTTPHandler(rm *RoomManager) http.Handler {
 
 		room, err := rm.CreateRoom(r.Context(), req.ID, req.Type, opts...)
 		if err != nil {
-			writeError(w, depthErrorStatus(err, http.StatusInternalServerError), err.Error())
+			writeError(w, refusedStatus(err, http.StatusInternalServerError), err.Error())
 			return
 		}
 		writeResponseStatus(w, http.StatusCreated, room)
@@ -572,7 +575,7 @@ func RoomHTTPHandler(rm *RoomManager) http.Handler {
 		}
 
 		if err := rm.JoinRoom(r.Context(), id, req.NodeID, req.Data); err != nil {
-			writeError(w, depthErrorStatus(err, http.StatusConflict), err.Error())
+			writeError(w, refusedStatus(err, http.StatusConflict), err.Error())
 			return
 		}
 
@@ -637,8 +640,8 @@ func RoomHTTPHandler(rm *RoomManager) http.Handler {
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		if tooDeep(metadata) {
-			writeError(w, http.StatusUnprocessableEntity, errTooDeep.Error())
+		if err := checkJSON(metadata); err != nil {
+			writeError(w, http.StatusUnprocessableEntity, err.Error())
 			return
 		}
 

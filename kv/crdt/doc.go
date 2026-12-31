@@ -103,7 +103,9 @@ func (d *Document) SetCounter(ctx context.Context, path string, delta int64) err
 
 // SetFieldState sets a typed field state at a path.
 // Use this for advanced use cases where you need to set a specific
-// CRDT type (counter, set, list) at a document path.
+// CRDT type (counter, set, list) at a document path. An item in a set or list
+// that nests more than 500 levels deep is not an error: the next read has null
+// in its place in a list, and leaves it out of a set.
 func (d *Document) SetFieldState(ctx context.Context, path string, fs *crdt.FieldState) error {
 	var value any
 	if fs != nil && fs.Type == crdt.TypeLWW {
@@ -142,7 +144,10 @@ func (d *Document) Resolve(ctx context.Context) (map[string]any, error) {
 	return state.Resolve(), nil
 }
 
-// Merge merges a remote document state into the local state.
+// Merge merges a remote document state into the local state. Like a server
+// that is sent a full state, it reports no error for a value that nests more
+// than 500 levels deep or a path with more than 100 parts: the next read has
+// null for the value, and leaves out the path.
 func (d *Document) Merge(ctx context.Context, remote *crdt.DocumentCRDTState) error {
 	local, err := d.load(ctx)
 	if err != nil {

@@ -690,17 +690,18 @@ func (c *SyncController) mergePushedLocked(ctx context.Context, batch *cursorBat
 // was. It compares the stored encoding, clock included, so it is exact for
 // an LWW register that lost (the merge returns the local register) and
 // conservative elsewhere: a state that only re-encodes differently counts
-// as changed and is redelivered, which is harmless.
+// as changed and is redelivered, which is harmless. Values nested too deep are
+// left out on both sides. Storing a state drops them and merging makes them
+// again, so either side can have one or not.
 func sameFieldState(local, merged *FieldState) bool {
 	if local == nil || merged == nil {
 		return false
 	}
-	merged.dropDeepValues() // As reading it did to local.
-	a, err := json.Marshal(local)
+	a, err := json.Marshal(local.withoutDeepValues())
 	if err != nil {
 		return false
 	}
-	b, err := json.Marshal(merged)
+	b, err := json.Marshal(merged.withoutDeepValues())
 	if err != nil {
 		return false
 	}
@@ -809,8 +810,8 @@ func (c *SyncController) HandlePresenceUpdate(ctx context.Context, update *Prese
 		}
 	}
 
-	if tooDeep(update.Data) {
-		return nil, errTooDeep // It would keep the topic from being sent to anyone.
+	if err := checkJSON(update.Data); err != nil {
+		return nil, err // It would keep the topic from being sent to anyone.
 	}
 
 	// A null data payload means the client is leaving.
@@ -1045,7 +1046,7 @@ func (c *SyncController) httpHandlePresenceUpdate(w http.ResponseWriter, r *http
 
 	event, err := c.HandlePresenceUpdate(r.Context(), &update)
 	if err != nil {
-		writeError(w, depthErrorStatus(err, http.StatusInternalServerError), err.Error())
+		writeError(w, refusedStatus(err, http.StatusInternalServerError), err.Error())
 		return
 	}
 

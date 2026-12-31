@@ -37,6 +37,7 @@ const states: [string, string, (deep: unknown) => object, unknown][] = [
   ["document field", "document", (v) => ({ doc_state: { fields: { p: lww(v) } } }), { p: null }],
   ["copy of a value", "counter", counter, 2],
   ["copy in a document", "document", (v) => ({ doc_state: { fields: { p: { type: "counter", hlc: h(1), node_id: "a", ...counter(v) } } } }), { p: 2 }],
+  ["copy next to a document in a document", "document", (value) => ({ doc_state: { fields: { p: { type: "document", hlc: h(1), node_id: "a", value, doc_state: { fields: { p: lww(1) } } } } } }), { p: { p: 1 } }],
   ["text attribute", "text", text, "abcd"],
 ];
 

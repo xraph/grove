@@ -282,6 +282,9 @@ func resolveFieldValue(fs *FieldState) any {
 		}
 		return []json.RawMessage{}
 	default:
+		if fs.Value == nil && fs.DocState != nil {
+			return fs.DocState.Resolve() // Its copy was nested too deep.
+		}
 		var v any
 		if fs.Value != nil {
 			json.Unmarshal(fs.Value, &v) //nolint:errcheck // best-effort display value

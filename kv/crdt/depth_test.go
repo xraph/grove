@@ -38,6 +38,12 @@ func TestDepth_AWriteThatWouldBeLostIsAnError(t *testing.T) {
 	require.NoError(t, d.SetFieldState(ctx, path(100), views))
 	require.NoError(t, d.SetCounter(ctx, path(100), 2))
 
+	list := crdt.NewRGAListState()
+	require.NoError(t, list.Insert("x", crdt.HLC{}, "n", crdt.HLC{Timestamp: 1, NodeID: "n"}))
+	copied := list.ToFieldState(crdt.HLC{Timestamp: 1, NodeID: "n"}, "n")
+	copied.Value = nested(501)
+	require.NoError(t, d.SetFieldState(ctx, "list", copied), "the value next to a list is only a copy")
+
 	for name, err := range map[string]error{
 		"map":            m.Set(ctx, "f", nested(501)),
 		"register":       r.Set(ctx, nested(501)),
@@ -54,8 +60,13 @@ func TestDepth_AWriteThatWouldBeLostIsAnError(t *testing.T) {
 	assert.Equal(t, nested(500), got)
 	state, err := d.State(ctx)
 	require.NoError(t, err)
-	require.Len(t, state.Fields, 3)
+	require.Len(t, state.Fields, 4)
 	assert.Equal(t, nested(500), state.Fields["set"].Value)
 	assert.Equal(t, nested(500), state.Fields["state"].Value)
+	assert.Equal(t, 1, crdt.ListFromFieldState(state.Fields["list"]).Len())
+	fields, err := m.State(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, "n", fields.Fields["f"].NodeID)
+	assert.False(t, fields.Fields["f"].HLC.IsZero())
 	assert.Equal(t, int64(5), crdt.CounterFromFieldState(state.Fields[path(100)]).Value())
 }

@@ -93,7 +93,8 @@ func (m *Map) All(ctx context.Context) (map[string]json.RawMessage, error) {
 	return result, nil
 }
 
-// Merge merges a remote CRDT State into the local state using per-field LWW merge.
+// Merge merges a remote CRDT State into the local state using per-field LWW
+// merge. A value that nests more than 500 levels deep reads as null afterwards.
 func (m *Map) Merge(ctx context.Context, remote *crdt.State) error {
 	local, err := m.load(ctx)
 	if err != nil {

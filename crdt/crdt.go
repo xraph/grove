@@ -143,18 +143,24 @@ func (fs *FieldState) dropDeepValue() {
 	}
 }
 
-// dropDeepValues does the same for a state built in memory, with the fields of
-// every document in it.
-func (fs *FieldState) dropDeepValues() {
-	fs.dropDeepValue()
-	if fs.DocState == nil {
-		return
+// withoutDeepValues returns the state as it reads after it is stored: without
+// values that are nested too deep, also in the documents in it. It changes
+// nothing in fs, which can share its parts with states somebody else uses.
+func (fs *FieldState) withoutDeepValues() *FieldState {
+	if fs == nil {
+		return nil
 	}
-	for _, field := range fs.DocState.Fields {
-		if field != nil {
-			field.dropDeepValues()
+	stored := *fs
+	stored.dropDeepValue()
+	if fs.DocState != nil {
+		doc := *fs.DocState
+		doc.Fields = make(map[string]*FieldState, len(fs.DocState.Fields))
+		for path, field := range fs.DocState.Fields {
+			doc.Fields[path] = field.withoutDeepValues()
 		}
+		stored.DocState = &doc
 	}
+	return &stored
 }
 
 // ChangeRecord represents a single field-level change for sync transport.

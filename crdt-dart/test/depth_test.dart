@@ -108,6 +108,21 @@ final _states =
         (v) => _doc({'p': _field('counter', _counter(v))}),
         {'p': 2},
       ),
+      (
+        'copy next to a document in a document',
+        'document',
+        (v) => _doc({
+          'p': _field('document', {
+            'value': v,
+            ..._doc({
+              'p': _field('lww', {'value': 1}),
+            }),
+          }),
+        }),
+        {
+          'p': {'p': 1},
+        },
+      ),
       ('text attribute', 'text', _text, 'abc'),
     ];
 

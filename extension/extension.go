@@ -966,7 +966,7 @@ func (c *crdtForgeController) handlePresenceUpdate(ctx forge.Context) error {
 
 	event, err := c.ctrl.HandlePresenceUpdate(ctx.Request().Context(), &update)
 	if err != nil {
-		return ctx.JSON(500, map[string]string{"error": err.Error()})
+		return ctx.JSON(refusedStatus(err, 500), map[string]string{"error": err.Error()})
 	}
 
 	return ctx.JSON(200, event)
@@ -1204,7 +1204,7 @@ func (c *crdtForgeController) handleCreateRoom(ctx forge.Context) error {
 
 	room, err := rm.CreateRoom(ctx.Request().Context(), req.ID, req.Type, opts...)
 	if err != nil {
-		return ctx.JSON(500, map[string]string{"error": err.Error()})
+		return ctx.JSON(refusedStatus(err, 500), map[string]string{"error": err.Error()})
 	}
 	return ctx.JSON(201, room)
 }
@@ -1236,7 +1236,7 @@ func (c *crdtForgeController) handleJoinRoom(ctx forge.Context) error {
 	}
 
 	if err := rm.JoinRoom(ctx.Request().Context(), id, req.NodeID, req.Data); err != nil {
-		return ctx.JSON(409, map[string]string{"error": err.Error()})
+		return ctx.JSON(refusedStatus(err, 409), map[string]string{"error": err.Error()})
 	}
 
 	info := rm.GetRoomInfo(id)
@@ -1315,9 +1315,18 @@ func (c *crdtForgeController) handleUpdateRoomMetadata(ctx forge.Context) error 
 		return ctx.JSON(400, map[string]string{"error": fmt.Sprintf("invalid request: %v", err)})
 	}
 	if err := rm.SetRoomMetadata(id, metadata); err != nil {
-		return ctx.JSON(404, map[string]string{"error": err.Error()})
+		return ctx.JSON(refusedStatus(err, 404), map[string]string{"error": err.Error()})
 	}
 	return ctx.NoContent(204)
+}
+
+// refusedStatus is the HTTP status for an error: 422 when the server refused
+// what it was sent, which no retry changes, and other for anything else.
+func refusedStatus(err error, other int) int {
+	if errors.Is(err, crdt.ErrPushRejected) {
+		return 422
+	}
+	return other
 }
 
 // splitAndTrim splits a string by sep and trims whitespace from each part.

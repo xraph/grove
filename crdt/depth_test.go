@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -113,6 +114,9 @@ var deepStates = map[string]struct {
 	"copy in a document": {"document", func(v string) string {
 		return nestedMalformed("counter", `"value":`+v+`,"counter_state":{"inc":{"a":2},"dec":{}}`)
 	}, `{"p":2}`},
+	"copy next to a document in a document": {"document", func(v string) string {
+		return nestedMalformed("document", `"value":`+v+`,`+nestedMalformed("lww", `"value":1`))
+	}, `{"p":{"p":1}}`},
 	"text attribute": {"text", func(v string) string {
 		return `"text_state":{"frags":{"` + misplacedKey + `":[` + strings.TrimSuffix(misplacedFrag(1, 0, "abc"), "}") + `,"attrs":{"b":{"value":` + v + `,"hlc":{"ts":"1","c":0,"node":"a"},"node_id":"a"}}}]}}`
 	}, `"abc"`},
@@ -223,6 +227,8 @@ func TestDepth_AChangeAtTheLimitIsWrittenOnce(t *testing.T) {
 		"document path":      deepOp("document", `"value":{"path":"`+path+`","value":`+nested(maxValueDepth)+`}`),
 		"list in a document": inDocument("list", item),
 		"copy in a document": inDocument("list", `"value":[`+nested(maxValueDepth)+`],`+item),
+		"documents in a document": inDocument("document", `"doc_state":{"fields":{"p":{"type":"document","hlc":{"ts":"1","c":0,"node":"a"},"node_id":"a",`+
+			nestedMalformed("list", item)+`}}}`),
 	} {
 		t.Run(name, func(t *testing.T) {
 			hub, rows := newMemPlugin(t)
@@ -243,9 +249,82 @@ func TestDepth_AChangeAtTheLimitIsWrittenOnce(t *testing.T) {
 	}
 }
 
-func TestSameFieldState_TakesADocumentWithAMissingField(t *testing.T) {
-	doc := &FieldState{Type: TypeDocument, DocState: &DocumentCRDTState{Fields: map[string]*FieldState{"gone": nil}}}
-	assert.True(t, sameFieldState(doc, doc))
+// Reading a field that two devices wrote merges their rows, and that makes the
+// copy again, so here it is the stored side that has one.
+func TestDepth_AFieldOfTwoDevicesAtTheLimitIsWrittenOnce(t *testing.T) {
+	as := strings.NewReplacer(`"ts":"5"`, `"ts":"6"`, `"node":"a"`, `"node":"b"`, `"node_id":"a"`, `"node_id":"b"`)
+	deep := nested(maxValueDepth)
+	for name, ops := range map[string][2]string{
+		"list":     {deepOp("list", `"list_op":{"op":"insert","value":`+deep+`}`), deepOp("list", `"list_op":{"op":"insert","value":1}`)},
+		"set":      {deepOp("set", `"set_op":{"op":"add","elements":[`+deep+`]}`), deepOp("set", `"set_op":{"op":"add","elements":[1]}`)},
+		"document": {deepOp("document", `"value":{"path":"p","value":`+deep+`}`), deepOp("document", `"value":{"path":"q","value":1}`)},
+	} {
+		t.Run(name, func(t *testing.T) {
+			a, aRows := newMemPlugin(t)
+			b, bRows := newMemPlugin(t)
+			b.nodeID = "other"
+			body := `{"node_id":"a","changes":[` + ops[0] + `,` + as.Replace(ops[1]) + `]}`
+			sync := func(to, from *Plugin) {
+				w := deepRequest(from, "/pull", `{"tables":["notes"],"node_id":"z"}`)
+				var pulled PullResponse
+				require.NoError(t, json.Unmarshal(w.Body.Bytes(), &pulled))
+				_, err := NewSyncer(to, WithTransport(&cannedPeer{changes: pulled.Changes}), WithSyncTables("notes"), WithRetry(0, 0, 0)).Sync(t.Context())
+				require.NoError(t, err)
+			}
+			round := func() {
+				w := deepRequest(a, "/push", body)
+				require.Equal(t, http.StatusOK, w.Code, w.Body)
+				sync(b, a)
+				sync(a, b)
+			}
+			round()
+			round()
+			require.Len(t, aRows.tables["notes"], 2)
+			writes := [2]int{aRows.writes, bRows.writes}
+			for range 3 {
+				round()
+			}
+			assert.Equal(t, writes, [2]int{aRows.writes, bRows.writes})
+		})
+	}
+}
+
+func TestSameFieldState(t *testing.T) {
+	list := func(copied string) *FieldState {
+		return malformedState(t, "document", nestedMalformed("list", `"list_state":{"nodes":{}}`+copied))
+	}
+	deep := list("")
+	deep.Value = json.RawMessage(nested(maxValueDepth + 1))
+	deep.DocState.Fields["p"].Value = json.RawMessage(nested(maxValueDepth + 1))
+	before := mustJSON(t, deep)
+	assert.True(t, sameFieldState(deep, list("")))
+	assert.True(t, sameFieldState(list(""), deep))
+	assert.Equal(t, before, mustJSON(t, deep), "somebody else can hold the state")
+
+	assert.False(t, sameFieldState(list(""), list(`,"value":[1]`)), "a copy that can be stored counts")
+	reset, deleted, missing := list(""), list(""), list("")
+	reset.DocState.ResetHLC = &HLC{Timestamp: 1}
+	deleted.DocState.Deleted = map[string]HLC{"q": {Timestamp: 1}}
+	missing.DocState.Fields["gone"] = nil
+	for _, other := range []*FieldState{reset, deleted, missing, nil} {
+		assert.False(t, sameFieldState(list(""), other))
+		assert.False(t, sameFieldState(other, list("")))
+	}
+	assert.True(t, sameFieldState(missing, missing))
+}
+
+// The copies of these documents go away, and what they hold must not.
+func TestDepth_ADocumentInADocumentKeepsWhatItHolds(t *testing.T) {
+	p, _ := newMemPlugin(t)
+	item := `"list_state":{"nodes":{"HLC{ts:1 c:0 node:a}":` + misplacedNode(1, 0, nested(maxValueDepth), "") + `}}`
+	op := deepOp("document", `"state":{"type":"document","hlc":{"ts":"5","c":0,"node":"a"},"node_id":"a",`+nestedMalformed("document", nestedMalformed("document", nestedMalformed("list", item)))+`}`)
+	for range 2 {
+		w := deepRequest(p, "/push", `{"node_id":"a","changes":[`+op+`]}`)
+		require.Equal(t, http.StatusOK, w.Code, w.Body)
+		st, err := p.Inspect(t.Context(), "notes", "1")
+		require.NoError(t, err)
+		assert.Equal(t, `{"p":{"p":{"p":[`+nested(maxValueDepth)+`]}}}`, mustJSON(t, st.Fields["f"].DocState.Resolve()))
+	}
 }
 
 // The server's own write reports it, as nobody would get the value.
@@ -282,6 +361,7 @@ func TestDepth_RoomsRefuseWhatIsTooDeep(t *testing.T) {
 	p, _ := newMemPlugin(t)
 	ctrl := NewSyncController(p, WithPresenceEnabled(true), WithRoomManager(true))
 	t.Cleanup(ctrl.Close)
+	assert.Equal(t, 422, refusedStatus(checkJSON([]byte("{")), 500))
 	rooms, sync := RoomHTTPHandler(ctrl.Rooms()), NewHTTPHandler(p, WithPresenceEnabled(true))
 	do := func(h http.Handler, method, path, body string) *httptest.ResponseRecorder {
 		w := httptest.NewRecorder()
@@ -317,13 +397,90 @@ func TestDepth_RoomsRefuseWhatIsTooDeep(t *testing.T) {
 		w := do(rooms, "GET", path, "")
 		assert.Equal(t, http.StatusOK, w.Code, path)
 		assert.True(t, json.Valid(w.Body.Bytes()), path)
+		assert.True(t, strings.HasSuffix(w.Body.String(), "\n"), path)
 	}
-	assert.Equal(t, http.StatusConflict, depthErrorStatus(assert.AnError, http.StatusConflict))
+	assert.Equal(t, http.StatusConflict, refusedStatus(assert.AnError, http.StatusConflict))
 	for _, state := range ctrl.presence.Get("room") {
 		if state.NodeID == "d" {
 			assert.Equal(t, "null", string(state.Data), "Update cannot refuse it")
 		}
 	}
+}
+
+// Only the server's own code can hand these over, as a request with one would
+// not decode.
+func TestRooms_RefuseWhatIsNotJSON(t *testing.T) {
+	p, _ := newMemPlugin(t)
+	ctrl := NewSyncController(p, WithPresenceEnabled(true), WithRoomManager(true))
+	t.Cleanup(ctrl.Close)
+	bad := json.RawMessage(`{"a":`)
+	require.ErrorIs(t, ctrl.Rooms().JoinRoom(t.Context(), "r", "a", bad), errNotJSON)
+	_, err := ctrl.HandlePresenceUpdate(t.Context(), &PresenceUpdate{NodeID: "a", Topic: "r", Data: bad})
+	require.ErrorIs(t, err, errNotJSON)
+	_, err = ctrl.Rooms().CreateRoom(t.Context(), "r", "x", func(r *Room) { r.Metadata = bad })
+	require.ErrorIs(t, err, errNotJSON)
+
+	_, err = ctrl.Rooms().CreateRoom(t.Context(), "r", "x")
+	require.NoError(t, err)
+	require.ErrorContains(t, ctrl.Rooms().SetRoomMetadata("r", func() {}), "marshal metadata")
+	require.NoError(t, ctrl.Rooms().JoinRoom(t.Context(), "r", "none", nil))
+	require.NoError(t, ctrl.Rooms().JoinRoom(t.Context(), "r", "empty", json.RawMessage{}))
+	ctrl.presence.Update(PresenceUpdate{NodeID: "a", Topic: "r", Data: bad})
+	var states []PresenceState
+	require.NoError(t, json.Unmarshal([]byte(mustJSON(t, ctrl.presence.Get("r"))), &states))
+	require.Len(t, states, 3)
+	for _, state := range states {
+		assert.Equal(t, "null", string(state.Data), state.NodeID)
+	}
+}
+
+// brokenHistory returns a state no answer can carry.
+type brokenHistory struct{}
+
+func (brokenHistory) Name() string { return "broken" }
+
+func (brokenHistory) AfterHistoryRead(_ context.Context, _, _ string, s *State) (*State, error) {
+	s.Fields["f"] = &FieldState{Type: TypeLWW, Value: json.RawMessage(`{`)}
+	return s, nil
+}
+
+func (brokenHistory) BeforeHistoryRead(context.Context, string, string, HLC) error { return nil }
+
+func TestAnswers_ThatCannotBeEncodedAreA500(t *testing.T) {
+	p, _ := newMemPlugin(t)
+	ctrl := NewSyncController(p, WithPresenceEnabled(true), WithRoomManager(true))
+	t.Cleanup(ctrl.Close)
+	require.NoError(t, ctrl.Rooms().JoinRoom(t.Context(), "r", "a", nil))
+	ctrl.presence.mu.Lock()
+	ctrl.presence.states["r"]["a"].Data = json.RawMessage(`{`)
+	ctrl.presence.mu.Unlock()
+
+	history := NewHTTPHandler(p, WithTimeTravelEnabled(true), WithControllerPlugin(brokenHistory{}))
+	for _, tc := range []struct {
+		h                  http.Handler
+		method, path, body string
+	}{
+		{RoomHTTPHandler(ctrl.Rooms()), "GET", "/rooms", ""},
+		{RoomHTTPHandler(ctrl.Rooms()), "GET", "/rooms/r", ""},
+		{RoomHTTPHandler(ctrl.Rooms()), "GET", "/rooms/r/participants", ""},
+		{history, "GET", "/history?table=notes&pk=1", ""},
+		{history, "POST", "/history", `{"table":"notes","pk":"1"}`},
+	} {
+		w := httptest.NewRecorder()
+		tc.h.ServeHTTP(w, httptest.NewRequestWithContext(t.Context(), tc.method, tc.path, strings.NewReader(tc.body)))
+		assert.Equal(t, http.StatusInternalServerError, w.Code, tc.path)
+		assert.Contains(t, w.Body.String(), "encode response", tc.path)
+	}
+
+	srv := httptest.NewServer(RoomHTTPHandler(NewRoomManager(NewPresenceManager(time.Minute, nil, nil), nil)))
+	t.Cleanup(srv.Close)
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, srv.URL+"/rooms", strings.NewReader(`{"id":"new"}`))
+	require.NoError(t, err)
+	res, err := srv.Client().Do(req)
+	require.NoError(t, err)
+	require.NoError(t, res.Body.Close())
+	assert.Equal(t, http.StatusCreated, res.StatusCode)
+	assert.Equal(t, "application/json", res.Header.Get("Content-Type"), "set before the status goes out")
 }
 
 func TestFieldState_ReportsWhatItCannotRead(t *testing.T) {
