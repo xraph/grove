@@ -20,6 +20,17 @@ func (m *MergeEngine) MergeField(local, remote *FieldState) (*FieldState, error)
 	if remote == nil {
 		return local, nil
 	}
+	merged, err := m.mergeBoth(local, remote)
+	if err == nil && merged == nil {
+		// Only a state built in Go gets here: UnmarshalJSON lets nothing in
+		// that cannot be encoded again.
+		return nil, fmt.Errorf("crdt: merged %s cannot be encoded as JSON", local.Type)
+	}
+	return merged, err
+}
+
+// mergeBoth returns nil when ToFieldState cannot encode the merged value.
+func (m *MergeEngine) mergeBoth(local, remote *FieldState) (*FieldState, error) {
 	if local.Type != remote.Type {
 		return nil, fmt.Errorf("crdt: cannot merge different types: %s vs %s", local.Type, remote.Type)
 	}

@@ -541,6 +541,21 @@ describe("records that need no repair", () => {
       });
       expect(store.getDocument("t", "1")).toMatchObject({ l: ["x"] });
     });
+
+    it.each<[string, (id: string) => HLC]>([
+      ["text", (id) => JSON.parse(id)],
+      ["a number", (id) => h(Number(id))],
+      ["an object of its own", (id) => { const { t, n } = id as unknown as { t: number; n: string }; return h(t, n); }],
+    ])("load when a plugin stores each id as %s", async (how, shownId) => {
+      const stored = { text: JSON.stringify(node.id), "a number": Number(node.id.ts), "an object of its own": { t: node.id.ts, n: node.id.node } }[how];
+      const store = await open({ [key]: { ...node, id: stored } }, {
+        name: "ids",
+        afterHydrate: (_t, _p, doc) => eachField(doc, (fs: FieldState) => ({
+          ...fs, list_state: { nodes: Object.fromEntries(Object.entries(fs.list_state!.nodes).map(([k, v]) => [k, { ...v, id: shownId(v.id as never) }])) },
+        })),
+      });
+      expect(store.getDocument("t", "1")).toMatchObject({ l: ["x"] });
+    });
   });
 
   it.each([["null", null], ["missing", undefined]])("import when the fields are %s", (_how, fields) => {

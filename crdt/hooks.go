@@ -128,8 +128,8 @@ func (p *Plugin) writeFieldStates(ctx context.Context, table, pk string, fields 
 
 			counter := NewPNCounterState()
 			if existing != nil {
-				if existingFS, ok := existing.Fields[fieldName]; ok {
-					counter = CounterFromFieldState(existingFS)
+				if stored := CounterFromFieldState(existing.Fields[fieldName]); stored != nil {
+					counter = stored
 				}
 			}
 
@@ -158,8 +158,8 @@ func (p *Plugin) writeFieldStates(ctx context.Context, table, pk string, fields 
 
 			set := NewORSetState()
 			if existing != nil {
-				if existingFS, ok := existing.Fields[fieldName]; ok {
-					set = SetFromFieldState(existingFS)
+				if stored := SetFromFieldState(existing.Fields[fieldName]); stored != nil {
+					set = stored
 				}
 			}
 

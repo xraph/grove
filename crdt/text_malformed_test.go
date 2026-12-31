@@ -229,15 +229,21 @@ func TestTextMalformed_GoldenFixture(t *testing.T) {
 }
 
 // A state can come from Go code or from another codec, and then no
-// UnmarshalJSON has dropped its nulls.
+// UnmarshalJSON has dropped its nulls. Nor has it moved a fragment to its own
+// key, so here one under another key is not shown.
 func TestTextMalformed_WithoutJSON(t *testing.T) {
 	texts := malformedTexts(t)
+	load := func(raw json.RawMessage) *TextState {
+		var s struct{ Frags map[string][]*TextFragment }
+		require.NoError(t, json.Unmarshal(raw, &s))
+		return &TextState{Frags: s.Frags}
+	}
+	misplaced := map[string]string{"origin under another key": "b"}
 	for i, c := range texts {
 		t.Run(c.Name, func(t *testing.T) {
-			load := func(raw json.RawMessage) *TextState {
-				var s struct{ Frags map[string][]*TextFragment }
-				require.NoError(t, json.Unmarshal(raw, &s))
-				return &TextState{Frags: s.Frags}
+			if want, ok := misplaced[c.Name]; ok {
+				assert.Equal(t, want, load(c.State).Value())
+				return
 			}
 			assert.Equal(t, c.Value, load(c.State).Value())
 			assert.Equal(t, c.Delta, append([]TextDelta{}, load(c.State).Delta()...))

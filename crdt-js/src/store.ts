@@ -92,26 +92,6 @@ export interface StateSnapshot {
  * - Fine-grained subscriptions for React hooks
  */
 /**
- * Migrate persisted CRDT states whose RGA list node maps were keyed with
- * the pre-parity `${ts}:${c}:${node}` format to the Go HLC.String()
- * format. Keys are authoritative-rebuilt from each node's id, so the
- * migration is idempotent and format-agnostic.
- */
-function normalizeHLCKeys(doc: DocumentState): void {
-  for (const fs of Object.values(doc.fields)) {
-    const nodes = fs?.list_state?.nodes;
-    if (!nodes) continue;
-    for (const [key, node] of listEntries(fs.list_state)) {
-      const canonical = hlcString(node.id);
-      if (key !== canonical) {
-        delete nodes[key];
-        nodes[canonical] = node;
-      }
-    }
-  }
-}
-
-/**
  * The record as the store can use it: with what usableState repairs, and
  * without the fields that have no clock, which nothing can merge. After a path
  * delete in a field with a name like "__proto__", older versions could save
@@ -1558,7 +1538,6 @@ export class CRDTStore {
     // Merge each field; skipping a whole existing document loses untouched fields.
     for (const [table, docs] of loadedState) {
       for (const [pk, stored] of docs) {
-        normalizeHLCKeys(stored);
         // Only a plugin can read what it stored, so look at fields after it.
         const doc = usableFields(this.plugins.dispatchAfterHydrate(table, pk, stored));
         for (const fs of Object.values(doc.fields)) this.clock.advanceTo(fs.hlc);

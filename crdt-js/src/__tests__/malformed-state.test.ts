@@ -1,6 +1,6 @@
 /**
- * Counter, set and document states with parts missing or null, as servers up
- * to v1.10.6 store and send them. Replays
+ * States with parts missing, null or under a key that is not theirs, as servers
+ * up to v1.10.6 store and send them. Replays
  * crdt/testdata/malformed_state_golden.json, which the Go tests write.
  * Regenerate it with
  * `UPDATE_GOLDEN=1 go test ./crdt/ -run TestMalformedState_GoldenFixture`.
@@ -24,10 +24,11 @@ const newStore = (storage?: StorageAdapter): CRDTStore =>
   new CRDTStore("me", new HybridClock("me"), storage, { persistDebounceMs: 0 });
 const record = (state: FieldState): DocumentState => ({ table: "t", pk: "1", tombstone: false, fields: { f: state } });
 
-describe.each(cases.map((c): [string, typeof c] => [c.name, c]))("a damaged state: %s", (_name, c) => {
-  const check = (store: CRDTStore): void => {
+describe.each(cases.map((c): [string, typeof c] => [c.name, c]))("a damaged state: %s", (name, c) => {
+  const check = (store: CRDTStore, merged = false): void => {
     expect(store.getDocument("t", "1")).toEqual({ _table: "t", _pk: "1", f: c.value });
-    expect(store.exportTable("t")["1"].fields.f).toEqual(c.stored);
+    // Merging gives a nested field without a state an empty one, as in Go.
+    if (!(merged && name.endsWith("without a state"))) expect(store.exportTable("t")["1"].fields.f).toEqual(c.stored);
 
     // It takes edits like any other, and clears up like any other.
     if (c.change.crdt_type === "set") {
@@ -38,6 +39,14 @@ describe.each(cases.map((c): [string, typeof c] => [c.name, c]))("a damaged stat
       store.incrementCounter("t", "1", "f", 3);
       expect(store.getDocument("t", "1")!.f).toBe((c.value as number) + 3);
       store.decrementCounter("t", "1", "f", 3);
+    } else if (c.change.crdt_type === "list") {
+      for (const id of store.getListNodeIds("t", "1", "f")) store.deleteFromList("t", "1", "f", id);
+      expect(store.getDocument("t", "1")!.f, "an edit finds every item").toEqual([]);
+      return;
+    } else if (c.change.crdt_type === "text") {
+      store.deleteText("t", "1", "f", 0, (c.value as string).length);
+      expect(store.getDocument("t", "1")!.f, "an edit finds every character").toBe("");
+      return;
     } else {
       store.applyChanges([{ table: "t", pk: "1", field: "f", crdt_type: "document", hlc: h(9), node_id: "b", value: { path: "z", value: 1 } }]);
       expect(store.getDocument("t", "1")!.f).toEqual({ ...(c.value as object), z: 1 });
@@ -60,7 +69,7 @@ describe.each(cases.map((c): [string, typeof c] => [c.name, c]))("a damaged stat
     await engine.sync();
     await engine.sync();
     expect(since).toEqual([undefined, "9"]);
-    check(store);
+    check(store, true);
   });
 
   it("imports", () => {
@@ -91,6 +100,8 @@ describe("a state that needs no repair", () => {
     ["counter", { counter_state: { inc: { a: 1 }, dec: {} } }],
     ["set", { set_state: { entries: { '"x"': [{ node: "a", hlc: h(1) }] }, removed: {} } }],
     ["document", { doc_state: { fields: { p: { type: "lww", hlc: h(1), node_id: "a", value: null } }, deleted: { q: h(2) } } }],
+    ["list", { list_state: { nodes: { "HLC{ts:1 c:0 node:a}": { id: h(1), node_id: "a", parent_id: h(0, ""), value: 1 }, bad: 1, none: null } } }],
+    ["text", { text_state: { frags: { "HLC{ts:1 c:0 node:a}": [null, { origin: h(1), start: 0, content: "x", length: 1 }], bad: 1, odd: ["x"] } } }],
     ["lww", { value: null }],
   ])("is the very same %s", (type, rest) => {
     const fs = { type, hlc: h(1), node_id: "a", ...rest } as unknown as FieldState;
@@ -101,5 +112,30 @@ describe("a state that needs no repair", () => {
     const doc_state = { fields: null, reset_hlc: h(3), deleted: { p: h(4) } } as never;
     expect(usableState({ type: "document", hlc: h(1), node_id: "a", doc_state }).doc_state)
       .toEqual({ fields: {}, reset_hlc: h(3), deleted: { p: h(4) } });
+  });
+
+  const node = (ts: number, value: string) => ({ id: h(ts), node_id: "a", parent_id: h(0, ""), value });
+  const frag = (ts: number, start: number, content: string) =>
+    ({ origin: h(ts), start, content, length: content.length, parent: { origin: h(0, ""), offset: 0 } });
+  const repaired = (state: object) => usableState({ type: "list", hlc: h(9), node_id: "a", ...copy(state) } as unknown as FieldState);
+
+  it("moves a list node to its key, whatever is there or next to it", () => {
+    const own = "HLC{ts:1 c:0 node:a}";
+    expect(repaired({ list_state: { nodes: { [own]: 1, bad: null, k: node(1, "x") } } }).list_state!.nodes)
+      .toEqual({ [own]: node(1, "x"), bad: null });
+  });
+
+  it("moves text to its key, past nulls and what is no fragment", () => {
+    const own = "HLC{ts:1 c:0 node:a}";
+    expect(repaired({ text_state: { frags: { [own]: [null, frag(1, 0, "ab")], bad: 1, k: [frag(1, 2, "cd"), null] } } }).text_state!.frags)
+      .toMatchObject({ [own]: [{ content: "ab" }, { content: "cd" }] });
+  });
+
+  it("does not change the state it repairs", () => {
+    for (const { change } of cases) {
+      const before = copy(change.state!);
+      usableState(change.state!);
+      expect(change.state).toEqual(before);
+    }
   });
 });

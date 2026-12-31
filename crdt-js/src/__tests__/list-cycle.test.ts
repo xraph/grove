@@ -6,7 +6,7 @@
 import { describe, it, expect } from "vitest";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { listElements, listNodeIds, mergeFieldState, mergeListState } from "../merge.js";
+import { listElements, listNodeIds, mergeFieldState, mergeListState, usableState } from "../merge.js";
 import { compactListState } from "../compact.js";
 import { CRDTStore } from "../store.js";
 import { HybridClock, HLC_ZERO } from "../hlc.js";
@@ -30,7 +30,8 @@ const shown = (store: CRDTStore) => store.getDocument<{ f: unknown[] }>("t", "1"
 describe("stored lists with a node that is its own ancestor", () => {
   it("has fixtures", () => expect(golden.states.length).toBeGreaterThan(40));
 
-  it.each(golden.states)("reads as Go reads it: $name", ({ state, value, ids }) => {
+  it.each(golden.states)("reads as Go reads it: $name", ({ state: stored, value, ids }) => {
+    const state = usableState({ type: "list", hlc: h(9), node_id: "a", list_state: stored }).list_state!;
     expect(listElements(state)).toEqual(value);
     expect(listNodeIds(state)).toEqual(ids);
     expect(listElements(mergeListState(state, structuredClone(state)))).toEqual(value);

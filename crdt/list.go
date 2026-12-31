@@ -36,7 +36,14 @@ type RGAListState struct {
 // can use are left behind: a null, and a node with the zero id. That id is the
 // head's own, so nothing could delete the node or follow it, and older clients
 // hang on it. A missing nodes map reads as an empty one.
+//
+// A node under another key than its id's moves to that one, where edits look
+// for it. Older versions never come back from two nodes with one id, so those
+// merge as two copies of it do.
 func (l *RGAListState) UnmarshalJSON(data []byte) error {
+	if string(data) == "null" {
+		return nil
+	}
 	var raw struct {
 		Nodes map[string]*RGANode `json:"nodes"`
 	}
@@ -44,10 +51,19 @@ func (l *RGAListState) UnmarshalJSON(data []byte) error {
 		return err
 	}
 	*l = *NewRGAListState()
+	var misplaced []string
 	for key, node := range raw.Nodes {
-		if node != nil && !node.ID.IsZero() {
+		switch {
+		case node == nil || node.ID.IsZero():
+		case key == rgaNodeKey(node.ID):
 			l.Nodes[key] = node
+		default:
+			misplaced = append(misplaced, key)
 		}
+	}
+	sort.Strings(misplaced) // the first of two copies gives the value
+	for _, key := range misplaced {
+		l.mergeNode(rgaNodeKey(raw.Nodes[key].ID), raw.Nodes[key])
 	}
 	return nil
 }
@@ -267,28 +283,33 @@ func MergeList(local, remote *RGAListState) *RGAListState {
 
 	// Merge remote nodes.
 	for key, remoteNode := range remote.Nodes {
-		if remoteNode == nil {
-			continue
-		}
-		if localNode, exists := merged.Nodes[key]; exists {
-			// Both have the same node. Tombstone wins (if either is tombstoned).
-			tombstone := localNode.Tombstone || remoteNode.Tombstone
-			if localNode.isPlaceholder() && !remoteNode.isPlaceholder() {
-				*localNode = *remoteNode
-			}
-			localNode.Tombstone = tombstone
-			if localNode.isPlaceholder() {
-				// Older versions named the deleting node here. Settle on
-				// one name, or two peers would keep swapping theirs.
-				localNode.NodeID = localNode.ID.NodeID
-			}
-		} else {
-			cp := *remoteNode
-			merged.Nodes[key] = &cp
+		if remoteNode != nil {
+			merged.mergeNode(key, remoteNode)
 		}
 	}
 
 	return merged
+}
+
+// mergeNode merges a copy of node into the one under key.
+func (l *RGAListState) mergeNode(key string, node *RGANode) {
+	known := l.Nodes[key]
+	if known == nil {
+		cp := *node
+		l.Nodes[key] = &cp
+		return
+	}
+	// Both are the same node. Tombstone wins (if either is tombstoned).
+	tombstone := known.Tombstone || node.Tombstone
+	if known.isPlaceholder() && !node.isPlaceholder() {
+		*known = *node
+	}
+	known.Tombstone = tombstone
+	if known.isPlaceholder() {
+		// Older versions named the deleting node here. Settle on one name, or
+		// two peers would keep swapping theirs.
+		known.NodeID = known.ID.NodeID
+	}
 }
 
 // ListOp represents a list operation for the sync transport.

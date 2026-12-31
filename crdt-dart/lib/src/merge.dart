@@ -150,7 +150,7 @@ bool _isPlaceholder(RgaNode n) =>
 
 /// Merges two copies of one node, or returns [existing] itself when [incoming]
 /// adds nothing.
-RgaNode _mergeNode(RgaNode existing, RgaNode incoming) {
+RgaNode mergeNode(RgaNode existing, RgaNode incoming) {
   final placeholder = _isPlaceholder(existing);
   final known = placeholder
       ? existing.nodeId == existing.id.node && _isPlaceholder(incoming)
@@ -176,7 +176,7 @@ RgaListState mergeList(RgaListState local, RgaListState remote) {
   final nodes = <String, RgaNode>{...local.nodes};
   for (final e in remote.nodes.entries) {
     final existing = nodes[e.key];
-    nodes[e.key] = existing == null ? e.value : _mergeNode(existing, e.value);
+    nodes[e.key] = existing == null ? e.value : mergeNode(existing, e.value);
   }
   return RgaListState(nodes);
 }
@@ -364,14 +364,9 @@ Object? resolveFieldValue(FieldState fs) => switch (fs.type) {
   CrdtType.set => fs.setState == null ? <Object?>[] : setElements(fs.setState!),
   CrdtType.list =>
     fs.listState == null ? <Object?>[] : listElements(fs.listState!),
-  CrdtType.text =>
-    fs.textState != null
-        ? textValue(fs.textState!)
-        : _deepCopy(fs.value?.value),
+  CrdtType.text => fs.textState == null ? '' : textValue(fs.textState!),
   CrdtType.document =>
-    fs.docState != null
-        ? documentResolve(fs.docState!)
-        : _deepCopy(fs.value?.value),
+    fs.docState == null ? <String, Object?>{} : documentResolve(fs.docState!),
   CrdtType.none => _deepCopy(fs.value?.value),
 };
 

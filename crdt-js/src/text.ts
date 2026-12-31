@@ -20,6 +20,7 @@ import type {
   AttrState,
 } from "./types.js";
 import { hlcAfter, hlcString, hlcTsString } from "./hlc.js";
+import { compareUTF8 } from "./utf8.js";
 
 const ZERO_HLC: HLC = { ts: 0, c: 0, node: "" };
 
@@ -49,6 +50,37 @@ export function textEntries(state: TextState): [string, TextFragment[]][] {
   return Object.entries(state.frags ?? {})
     .map(([key, frags]): [string, TextFragment[]] => [key, (frags ?? []).filter((f) => f !== null)])
     .filter(([, frags]) => frags.length > 0);
+}
+
+/**
+ * The text with every fragment under the key of its own origin, where edits
+ * look for it. One that moves merges with what is there as another device's
+ * would, and of an origin under several wrong keys, only the first key's do.
+ * Returns the state itself when nothing has to move, and leaves alone what is
+ * no fragment. Mirrors Go TextState.UnmarshalJSON.
+ */
+export function usableText(state: TextState): TextState {
+  const isOwn = (key: string, f: TextFragment | null): boolean => !f?.origin || hlcString(f.origin) === key;
+  const known = Object.entries(state.frags ?? {}).filter(([, frags]) => Array.isArray(frags));
+  if (known.every(([key, frags]) => frags.every((f) => isOwn(key, f)))) return state;
+
+  const own = new Map<string, TextFragment[]>();
+  const moved = new Map<string, { from: string; frags: TextFragment[] }>();
+  for (const [key, frags] of known.sort(([a], [b]) => compareUTF8(a, b))) {
+    const kept = frags.filter((f) => isOwn(key, f));
+    if (kept.length > 0) own.set(key, kept);
+    for (const f of frags) {
+      if (isOwn(key, f)) continue;
+      const origin = hlcString(f.origin);
+      const known = moved.get(origin);
+      if (!known) moved.set(origin, { from: key, frags: [f] });
+      else if (known.from === key) known.frags.push(f);
+    }
+  }
+  for (const [origin, { frags }] of moved) {
+    own.set(origin, mergeOriginFrags(own.get(origin)?.filter((f) => f !== null), frags));
+  }
+  return { frags: Object.fromEntries(own) };
 }
 
 /** The fragments under one key, for an edit in place. */

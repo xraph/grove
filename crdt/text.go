@@ -84,7 +84,14 @@ type TextState struct {
 // the shadow table comes through here, so this is where a null fragment is
 // left behind, and an origin with no fragments at all. Neither says anything,
 // and older clients fail on them. A missing frags map reads as an empty one.
+//
+// A fragment under another key than its origin's moves to that one, where
+// edits look for it, and merges with what is there as another device's would.
+// Of an origin under several such keys, only the first key's fragments do.
 func (t *TextState) UnmarshalJSON(data []byte) error {
+	if string(data) == "null" {
+		return nil
+	}
 	var raw struct {
 		Frags map[string][]*TextFragment `json:"frags"`
 	}
@@ -92,10 +99,33 @@ func (t *TextState) UnmarshalJSON(data []byte) error {
 		return err
 	}
 	*t = *NewTextState()
+	var misplaced []string
 	for key, frags := range raw.Frags {
-		if frags = withoutNulls(frags); len(frags) > 0 {
+		frags = withoutNulls(frags)
+		isOwn := func(f *TextFragment) bool { return textOriginKey(f.Origin) == key }
+		if slices.ContainsFunc(frags, func(f *TextFragment) bool { return !isOwn(f) }) {
+			misplaced = append(misplaced, key)
+			frags = slices.DeleteFunc(slices.Clone(frags), func(f *TextFragment) bool { return !isOwn(f) })
+		}
+		if len(frags) > 0 {
 			t.Frags[key] = frags
 		}
+	}
+	sort.Strings(misplaced)
+	moved := make(map[string][]*TextFragment)
+	from := make(map[string]string)
+	for _, key := range misplaced {
+		for _, f := range withoutNulls(raw.Frags[key]) {
+			own := textOriginKey(f.Origin)
+			if first, ok := from[own]; own == key || ok && first != key {
+				continue
+			}
+			from[own] = key
+			moved[own] = append(moved[own], f)
+		}
+	}
+	for own, frags := range moved {
+		t.Frags[own] = mergeOriginFrags(t.Frags[own], frags)
 	}
 	return nil
 }

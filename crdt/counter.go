@@ -21,6 +21,9 @@ type PNCounterState struct {
 // the shadow table comes through here, and older clients fail on a missing
 // map, so it reads as an empty one.
 func (c *PNCounterState) UnmarshalJSON(data []byte) error {
+	if string(data) == "null" {
+		return nil
+	}
 	var raw struct {
 		Increments map[string]int64 `json:"inc"`
 		Decrements map[string]int64 `json:"dec"`

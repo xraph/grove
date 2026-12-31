@@ -22,8 +22,12 @@ type ORSetState struct {
 // UnmarshalJSON implements json.Unmarshaler. Every state from a peer or from
 // the shadow table comes through here, so this is where an element without
 // tags is left behind: it is not in the set, and older clients fail on a null
-// there. A missing map reads as an empty one.
+// there. So is one whose key is not JSON, which has no value to show and would
+// keep the whole set from being encoded. A missing map reads as an empty one.
 func (s *ORSetState) UnmarshalJSON(data []byte) error {
+	if string(data) == "null" {
+		return nil
+	}
 	var raw struct {
 		Entries map[string][]Tag `json:"entries"`
 		Removed map[string]bool  `json:"removed"`
@@ -33,7 +37,7 @@ func (s *ORSetState) UnmarshalJSON(data []byte) error {
 	}
 	*s = *NewORSetState()
 	for elem, tags := range raw.Entries {
-		if len(tags) > 0 {
+		if len(tags) > 0 && json.Valid([]byte(elem)) {
 			s.Entries[elem] = tags
 		}
 	}

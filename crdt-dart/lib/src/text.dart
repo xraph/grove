@@ -674,7 +674,9 @@ TextFragment _combineFrags(TextFragment a, TextFragment b) {
   return out;
 }
 
-List<TextFragment> _mergeOriginFrags(
+/// Merges the fragments of one origin from two sides. Port of Go
+/// `mergeOriginFrags`.
+List<TextFragment> mergeOriginFrags(
   List<TextFragment>? a,
   List<TextFragment>? b,
 ) {
@@ -724,7 +726,7 @@ TextState mergeText(TextState? local, TextState? remote) {
   final merged = newTextState();
   final keys = {...local.frags.keys, ...remote.frags.keys};
   for (final k in keys) {
-    merged.frags[k] = _mergeOriginFrags(local.frags[k], remote.frags[k]);
+    merged.frags[k] = mergeOriginFrags(local.frags[k], remote.frags[k]);
   }
   return merged;
 }

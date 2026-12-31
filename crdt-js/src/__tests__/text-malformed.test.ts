@@ -7,7 +7,7 @@ import { describe, it, expect } from "vitest";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import {
-  applyTextOp, applyTextOpTo, mergeText, newTextState, textDelta, textInsert, textInsertSpan, textLength, textOriginKey, textValue,
+  applyTextOp, applyTextOpTo, mergeText, newTextState, textDelta, textInsert, textInsertSpan, textLength, textOriginKey, textValue, usableText,
 } from "../text.js";
 import { compactTextState } from "../compact.js";
 import { CRDTStore } from "../store.js";
@@ -36,7 +36,8 @@ const sorted = (v: unknown): string => JSON.stringify(v, (_, x) =>
 describe("stored texts that are malformed", () => {
   it("has fixtures", () => expect(golden.length).toBeGreaterThan(50));
 
-  it.each(golden)("reads as Go reads it: $name", ({ state, value, length, delta, compacted }) => {
+  it.each(golden)("reads as Go reads it: $name", ({ state: stored, value, length, delta, compacted }) => {
+    const state = usableText(stored);
     const before = structuredClone(state);
     expect(textValue(state)).toBe(value);
     expect(textLength(state)).toBe(length);
@@ -48,10 +49,11 @@ describe("stored texts that are malformed", () => {
 
   it.each(golden.map((c, i) => ({ ...c, previous: golden[Math.max(i - 1, 0)].state })))(
     "merges as Go merges it: $name", ({ state, previous, merged }) => {
-      expect(textValue(mergeText(state, previous))).toBe(merged);
+      expect(textValue(mergeText(usableText(state), usableText(previous)))).toBe(merged);
     });
 
-  it.each(golden)("takes edits as Go takes them: $name", ({ state, scripts }) => {
+  it.each(golden)("takes edits as Go takes them: $name", ({ state: stored, scripts }) => {
+    const state = usableText(stored);
     const starts = scripts.flatMap(({ from_merge, ...script }) =>
       (from_merge ? [mergeText(newTextState(), state), mergeText(state, newTextState())] : [state])
         .map((start) => ({ ...script, start })));
@@ -84,7 +86,7 @@ describe("stored texts that are malformed", () => {
     store.applyChanges([carrier(9, structuredClone(state))]);
     store.applyChanges([carrier(10, structuredClone(state))]);
     const shown = () => store.getText("t", "1", "f");
-    expect(shown()).toBe(textValue(mergeText(state, state)));
+    expect(shown()).toBe(textValue(mergeText(usableText(state), usableText(state))));
 
     store.insertText("t", "1", "f", 0, "new");
     expect(shown()).toContain("new");

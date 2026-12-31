@@ -2,7 +2,6 @@ package crdt
 
 import (
 	"encoding/json"
-	"maps"
 	"sort"
 	"strings"
 )
@@ -29,22 +28,59 @@ type DocumentCRDTState struct {
 	Deleted map[string]HLC `json:"deleted,omitempty"`
 }
 
+// maxDocumentDepth is how many documents can be nested in one another. A
+// client edits paths, and never makes even one nested document, but a peer can
+// send thousands, and clients run out of stack on those.
+const maxDocumentDepth = 32
+
 // UnmarshalJSON implements json.Unmarshaler. Every state from a peer or from
-// the shadow table comes through here, so this is where a null field is left
-// behind: it says nothing, and older clients fail on it. A missing fields map
-// reads as an empty one.
+// the shadow table comes through here, so this is where a field that older
+// clients fail on is left behind: a null, one of an unknown type, and a
+// document nested more than maxDocumentDepth deep. A missing fields map reads
+// as an empty one.
 func (d *DocumentCRDTState) UnmarshalJSON(data []byte) error {
-	type plain DocumentCRDTState // without this method
-	var raw plain
+	if string(data) == "null" {
+		return nil
+	}
+	var raw rawDocument
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return err
 	}
-	*d = DocumentCRDTState(raw)
-	if d.Fields == nil {
-		d.Fields = make(map[string]*FieldState)
-	}
-	maps.DeleteFunc(d.Fields, func(_ string, fs *FieldState) bool { return fs == nil })
+	*d = *raw.state(1)
 	return nil
+}
+
+// rawDocument and rawField decode a document and all that is nested in it in
+// one go. With an UnmarshalJSON call for each level, every level would read
+// all the levels below it again.
+type rawDocument struct {
+	documentWithoutMethods
+	Fields map[string]*rawField `json:"fields"`
+}
+
+type rawField struct {
+	FieldState
+	DocState *rawDocument `json:"doc_state"`
+}
+
+type documentWithoutMethods DocumentCRDTState
+
+func (r *rawDocument) state(depth int) *DocumentCRDTState {
+	d := DocumentCRDTState(r.documentWithoutMethods)
+	d.Fields = make(map[string]*FieldState, len(r.Fields))
+	for path, raw := range r.Fields {
+		if raw == nil || raw.Type != "" && !ValidCRDTType(string(raw.Type)) {
+			continue
+		}
+		if raw.DocState != nil {
+			if depth == maxDocumentDepth {
+				continue
+			}
+			raw.FieldState.DocState = raw.DocState.state(depth + 1)
+		}
+		d.Fields[path] = &raw.FieldState
+	}
+	return &d
 }
 
 // NewDocumentCRDTState creates an empty document CRDT state.

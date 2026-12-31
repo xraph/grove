@@ -1,7 +1,11 @@
+import 'dart:convert';
+
 import 'package:meta/meta.dart';
 
 import 'go_json.dart';
 import 'hlc.dart';
+import 'merge.dart';
+import 'text.dart';
 import 'wire_helpers.dart';
 
 /// Encodes a wire object with Go's `json.Marshal` value and string rules
@@ -57,6 +61,9 @@ enum CrdtType {
 
   /// The wire string.
   final String wire;
+
+  static bool _isKnown(Object? s) =>
+      s == null || values.any((type) => type.wire == s);
 
   /// Decodes a wire string; throws [FormatException] for an unknown one.
   static CrdtType fromWire(Object? s) => switch (s) {
@@ -441,16 +448,37 @@ final class TextState {
   /// Decodes the Go wire form.
   ///
   /// Leaves out what says nothing, as Go does: a null fragment, and an origin
-  /// with no fragments at all.
-  static TextState fromJson(Object? j) => TextState(
-    wireMap(
+  /// with no fragments at all. A fragment under another key than its origin's
+  /// moves to that one, where edits look for it, and merges with what is there
+  /// as another device's would. Of an origin under several such keys, only the
+  /// first key's fragments do.
+  static TextState fromJson(Object? j) {
+    final frags = wireMap(
       wireObj(j)['frags'],
       (v) => wireList(
         v,
         (f) => f == null ? null : TextFragment.fromJson(f),
       ).nonNulls.toList(),
-    )..removeWhere((_, frags) => frags.isEmpty),
-  );
+    );
+    final misplaced = [
+      for (final e in frags.entries)
+        if (e.value.any((f) => hlcString(f.origin) != e.key)) e.key,
+    ]..sort(compareGoStrings);
+    final moved = <String, (String, List<TextFragment>)>{};
+    for (final key in misplaced) {
+      frags[key]!.removeWhere((f) {
+        final own = hlcString(f.origin);
+        if (own == key) return false;
+        final (from, there) = moved[own] ??= (key, []);
+        if (from == key) there.add(f);
+        return true;
+      });
+    }
+    for (final MapEntry(key: own, value: (_, there)) in moved.entries) {
+      frags[own] = mergeOriginFrags(frags[own], there);
+    }
+    return TextState(frags..removeWhere((_, frags) => frags.isEmpty));
+  }
 }
 
 /// A text edit. Mirrors Go `crdt.TextOp`.
@@ -559,12 +587,13 @@ final class OrSetState {
 
   /// Decodes the Go wire form.
   ///
-  /// Leaves out an element without tags, as Go does: it is not in the set.
+  /// Leaves out an element without tags, as Go does: it is not in the set. So
+  /// is one whose key is not JSON, which has no value to show.
   static OrSetState fromJson(Object? j) {
     final m = wireObj(j);
     return OrSetState(
       entries: wireMap(m['entries'], (v) => wireList(v, OrSetTag.fromJson))
-        ..removeWhere((_, tags) => tags.isEmpty),
+        ..removeWhere((key, tags) => tags.isEmpty || !_isJson(key)),
       removed: wireMap(m['removed'], (v) {
         if (v is bool) return v;
         throw FormatException(
@@ -572,6 +601,15 @@ final class OrSetState {
         );
       }),
     );
+  }
+}
+
+bool _isJson(String key) {
+  try {
+    jsonDecode(key);
+    return true;
+  } on FormatException {
+    return false;
   }
 }
 
@@ -642,11 +680,25 @@ final class RgaListState {
   ///
   /// Leaves out what nothing can use, as Go does: a null, and a node with the
   /// zero id. That id is the head's own, so nothing could delete the node or
-  /// follow it.
-  static RgaListState fromJson(Object? j) => RgaListState(
-    wireMap(wireObj(j)['nodes'], RgaNode.fromJson)
-      ..removeWhere((_, node) => node.id.isZero),
-  );
+  /// follow it. A node under another key than its id's moves to that one, where
+  /// edits look for it, and nodes with one id merge as two copies of it do.
+  static RgaListState fromJson(Object? j) {
+    final nodes = wireMap(wireObj(j)['nodes'], RgaNode.fromJson)
+      ..removeWhere((_, node) => node.id.isZero);
+    final misplaced = [
+      for (final e in nodes.entries)
+        if (e.key != hlcString(e.value.id)) e.key,
+    ]..sort(compareGoStrings);
+    final moved = [for (final key in misplaced) nodes.remove(key)!];
+    for (final node in moved) {
+      nodes.update(
+        hlcString(node.id),
+        (known) => mergeNode(known, node),
+        ifAbsent: () => node,
+      );
+    }
+    return RgaListState(nodes);
+  }
 }
 
 /// The state of a nested document CRDT. Mirrors Go `crdt.DocumentCRDTState`.
@@ -682,12 +734,27 @@ final class DocumentCrdtState {
 
   /// Decodes the Go wire form.
   ///
-  /// Leaves out a null field, as Go does: it says nothing.
-  static DocumentCrdtState fromJson(Object? j) => DocumentCrdtState(
+  /// Leaves out a null field, one of an unknown type, and a document nested
+  /// more than [_maxDepth] deep, as Go does.
+  static DocumentCrdtState fromJson(Object? j) => _fromJson(j, 1);
+
+  /// How many documents can be nested in one another. Editing paths never
+  /// makes even one nested document, but a peer can send thousands, and
+  /// reading those runs out of stack. Mirrors Go `maxDocumentDepth`.
+  static const _maxDepth = 32;
+
+  static bool _isField(Object? j, int depth) {
+    if (j == null) return false;
+    final m = wireObj(j);
+    return CrdtType._isKnown(m['type']) &&
+        !(m['doc_state'] != null && depth == _maxDepth);
+  }
+
+  static DocumentCrdtState _fromJson(Object? j, int depth) => DocumentCrdtState(
     wireMap({
       for (final e in wireObj(wireObj(j)['fields']).entries)
-        if (e.value != null) e.key: e.value,
-    }, FieldState.fromJson),
+        if (_isField(e.value, depth)) e.key: e.value,
+    }, (f) => FieldState._fromJson(f, depth + 1)),
     wireObj(j)['reset_hlc'] == null
         ? null
         : HLC.fromJson(wireObj(j)['reset_hlc']),
@@ -775,7 +842,9 @@ final class FieldState {
   };
 
   /// Decodes the Go wire form. A missing `type` decodes as [CrdtType.none].
-  static FieldState fromJson(Object? j) {
+  static FieldState fromJson(Object? j) => _fromJson(j, 1);
+
+  static FieldState _fromJson(Object? j, int depth) {
     final m = wireObj(j);
     return FieldState(
       type: CrdtType.fromWire(m['type']),
@@ -793,7 +862,7 @@ final class FieldState {
           : RgaListState.fromJson(m['list_state']),
       docState: m['doc_state'] == null
           ? null
-          : DocumentCrdtState.fromJson(m['doc_state']),
+          : DocumentCrdtState._fromJson(m['doc_state'], depth),
       textState: m['text_state'] == null
           ? null
           : TextState.fromJson(m['text_state']),
