@@ -38,6 +38,7 @@ import {
   setElementKey,
   canonicalSetState,
   onlyPathDeletes,
+  usableState,
 } from "./merge.js";
 import {
   newTextState,
@@ -111,17 +112,19 @@ function normalizeHLCKeys(doc: DocumentState): void {
 }
 
 /**
- * The record without the fields that have no clock, which nothing can merge.
- * After a path delete in a field with a name like "__proto__", older versions
- * could save such a field, and then the whole store did not load.
+ * The record as the store can use it: with what usableState repairs, and
+ * without the fields that have no clock, which nothing can merge. After a path
+ * delete in a field with a name like "__proto__", older versions could save
+ * such a field, and then the whole store did not load.
  *
  * It comes back when its history is pulled again, as it is after a restart,
  * or with the next change to it.
  */
-function timedFields(doc: DocumentState): DocumentState {
-  const fields = Object.entries(doc?.fields ?? {});
-  if (fields.every(([, fs]) => fs?.hlc)) return doc;
-  return { ...doc, fields: Object.fromEntries(fields.filter(([, fs]) => fs?.hlc)) };
+function usableFields(doc: DocumentState): DocumentState {
+  const known = Object.entries(doc?.fields ?? {});
+  const fields = known.filter(([, fs]) => fs?.hlc).map(([name, fs]): [string, FieldState] => [name, usableState(fs)]);
+  if (fields.length === known.length && fields.every(([, fs], i) => fs === known[i][1])) return doc;
+  return { ...doc, fields: Object.fromEntries(fields) };
 }
 
 /**
@@ -1502,7 +1505,7 @@ export class CRDTStore {
     // Load tables from snapshot.
     for (const [tableName, docs] of Object.entries(snapshot.tables)) {
       for (const [pk, doc] of Object.entries(docs)) {
-        this.setDocument(tableName, pk, timedFields(JSON.parse(JSON.stringify(doc))));
+        this.setDocument(tableName, pk, usableFields(JSON.parse(JSON.stringify(doc))));
       }
     }
 
@@ -1557,7 +1560,7 @@ export class CRDTStore {
       for (const [pk, stored] of docs) {
         normalizeHLCKeys(stored);
         // Only a plugin can read what it stored, so look at fields after it.
-        const doc = timedFields(this.plugins.dispatchAfterHydrate(table, pk, stored));
+        const doc = usableFields(this.plugins.dispatchAfterHydrate(table, pk, stored));
         for (const fs of Object.values(doc.fields)) this.clock.advanceTo(fs.hlc);
         if (doc.tombstone_hlc) this.clock.advanceTo(doc.tombstone_hlc);
         const current = this.getDoc(table, pk);

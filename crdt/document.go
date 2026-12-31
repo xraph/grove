@@ -2,6 +2,7 @@ package crdt
 
 import (
 	"encoding/json"
+	"maps"
 	"sort"
 	"strings"
 )
@@ -28,6 +29,24 @@ type DocumentCRDTState struct {
 	Deleted map[string]HLC `json:"deleted,omitempty"`
 }
 
+// UnmarshalJSON implements json.Unmarshaler. Every state from a peer or from
+// the shadow table comes through here, so this is where a null field is left
+// behind: it says nothing, and older clients fail on it. A missing fields map
+// reads as an empty one.
+func (d *DocumentCRDTState) UnmarshalJSON(data []byte) error {
+	type plain DocumentCRDTState // without this method
+	var raw plain
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	*d = DocumentCRDTState(raw)
+	if d.Fields == nil {
+		d.Fields = make(map[string]*FieldState)
+	}
+	maps.DeleteFunc(d.Fields, func(_ string, fs *FieldState) bool { return fs == nil })
+	return nil
+}
+
 // NewDocumentCRDTState creates an empty document CRDT state.
 func NewDocumentCRDTState() *DocumentCRDTState {
 	return &DocumentCRDTState{
@@ -41,18 +60,21 @@ func (d *DocumentCRDTState) SetField(path string, value any, clock HLC, nodeID s
 	if err != nil {
 		return err
 	}
-	d.Fields[path] = &FieldState{
+	d.SetFieldState(path, &FieldState{
 		Type:   TypeLWW,
 		HLC:    clock,
 		NodeID: nodeID,
 		Value:  raw,
-	}
+	})
 	return nil
 }
 
 // SetFieldState sets a field at the given path with an explicit FieldState.
 // Use this for non-LWW types (counters, sets, lists).
 func (d *DocumentCRDTState) SetFieldState(path string, fs *FieldState) {
+	if d.Fields == nil {
+		d.Fields = make(map[string]*FieldState)
+	}
 	d.Fields[path] = fs
 }
 

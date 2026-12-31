@@ -1,5 +1,7 @@
 package crdt
 
+import "encoding/json"
+
 // PNCounterState holds the per-node increment and decrement maps for a
 // PN-Counter (Positive-Negative Counter). The global value is:
 //
@@ -13,6 +15,27 @@ type PNCounterState struct {
 
 	// Decrements maps nodeID → total decrements from that node.
 	Decrements map[string]int64 `json:"dec"`
+}
+
+// UnmarshalJSON implements json.Unmarshaler. Every state from a peer or from
+// the shadow table comes through here, and older clients fail on a missing
+// map, so it reads as an empty one.
+func (c *PNCounterState) UnmarshalJSON(data []byte) error {
+	var raw struct {
+		Increments map[string]int64 `json:"inc"`
+		Decrements map[string]int64 `json:"dec"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	*c = *NewPNCounterState()
+	if raw.Increments != nil {
+		c.Increments = raw.Increments
+	}
+	if raw.Decrements != nil {
+		c.Decrements = raw.Decrements
+	}
+	return nil
 }
 
 // NewPNCounterState creates an empty PN-Counter state.
@@ -40,6 +63,9 @@ func (c *PNCounterState) Increment(nodeID string, delta int64) {
 	if delta <= 0 {
 		return
 	}
+	if c.Increments == nil {
+		c.Increments = make(map[string]int64)
+	}
 	c.Increments[nodeID] += delta
 }
 
@@ -47,6 +73,9 @@ func (c *PNCounterState) Increment(nodeID string, delta int64) {
 func (c *PNCounterState) Decrement(nodeID string, delta int64) {
 	if delta <= 0 {
 		return
+	}
+	if c.Decrements == nil {
+		c.Decrements = make(map[string]int64)
 	}
 	c.Decrements[nodeID] += delta
 }

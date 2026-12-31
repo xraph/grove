@@ -558,10 +558,13 @@ final class OrSetState {
   };
 
   /// Decodes the Go wire form.
+  ///
+  /// Leaves out an element without tags, as Go does: it is not in the set.
   static OrSetState fromJson(Object? j) {
     final m = wireObj(j);
     return OrSetState(
-      entries: wireMap(m['entries'], (v) => wireList(v, OrSetTag.fromJson)),
+      entries: wireMap(m['entries'], (v) => wireList(v, OrSetTag.fromJson))
+        ..removeWhere((_, tags) => tags.isEmpty),
       removed: wireMap(m['removed'], (v) {
         if (v is bool) return v;
         throw FormatException(
@@ -678,8 +681,13 @@ final class DocumentCrdtState {
   };
 
   /// Decodes the Go wire form.
+  ///
+  /// Leaves out a null field, as Go does: it says nothing.
   static DocumentCrdtState fromJson(Object? j) => DocumentCrdtState(
-    wireMap(wireObj(j)['fields'], FieldState.fromJson),
+    wireMap({
+      for (final e in wireObj(wireObj(j)['fields']).entries)
+        if (e.value != null) e.key: e.value,
+    }, FieldState.fromJson),
     wireObj(j)['reset_hlc'] == null
         ? null
         : HLC.fromJson(wireObj(j)['reset_hlc']),

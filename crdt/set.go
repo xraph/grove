@@ -19,6 +19,30 @@ type ORSetState struct {
 	Removed map[string]bool `json:"removed"`
 }
 
+// UnmarshalJSON implements json.Unmarshaler. Every state from a peer or from
+// the shadow table comes through here, so this is where an element without
+// tags is left behind: it is not in the set, and older clients fail on a null
+// there. A missing map reads as an empty one.
+func (s *ORSetState) UnmarshalJSON(data []byte) error {
+	var raw struct {
+		Entries map[string][]Tag `json:"entries"`
+		Removed map[string]bool  `json:"removed"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	*s = *NewORSetState()
+	for elem, tags := range raw.Entries {
+		if len(tags) > 0 {
+			s.Entries[elem] = tags
+		}
+	}
+	if raw.Removed != nil {
+		s.Removed = raw.Removed
+	}
+	return nil
+}
+
 // Tag uniquely identifies an add operation.
 type Tag struct {
 	NodeID string `json:"node"`
@@ -59,6 +83,9 @@ func (s *ORSetState) Add(element any, nodeID string, clock HLC) error {
 		return err
 	}
 	tag := Tag{NodeID: nodeID, HLC: clock}
+	if s.Entries == nil {
+		s.Entries = make(map[string][]Tag)
+	}
 	s.Entries[key] = append(s.Entries[key], tag)
 	return nil
 }
@@ -68,6 +95,9 @@ func (s *ORSetState) Remove(element any) error {
 	key, err := marshalElement(element)
 	if err != nil {
 		return err
+	}
+	if s.Removed == nil {
+		s.Removed = make(map[string]bool)
 	}
 	for _, tag := range s.Entries[key] {
 		s.Removed[removedKey(key, tag)] = true

@@ -623,6 +623,33 @@ export function onlyPathDeletes(fs: FieldState): boolean {
 }
 
 /**
+ * The field with whatever a counter, set or document state should hold and
+ * does not: a null or missing map, an element without tags, a null field. Go
+ * never sends those, but older servers do. Lists and texts are left alone, as
+ * listEntries and textEntries skip what is damaged there. Mirrors Go's
+ * UnmarshalJSON of these states. Returns the field itself when it is whole.
+ */
+export function usableState(fs: FieldState): FieldState {
+  const { counter_state: counter, set_state: set, doc_state: doc } = fs;
+  let usable = fs;
+  if (counter && !(counter.inc && counter.dec)) {
+    usable = { ...usable, counter_state: { inc: counter.inc ?? {}, dec: counter.dec ?? {} } };
+  }
+  if (set && !(set.entries && set.removed && Object.values(set.entries).every((tags) => tags?.length))) {
+    const entries = Object.entries(set.entries ?? {}).filter(([, tags]) => tags?.length);
+    usable = { ...usable, set_state: { entries: Object.fromEntries(entries), removed: set.removed ?? {} } };
+  }
+  if (doc) {
+    const known = Object.entries(doc.fields ?? {});
+    const fields = known.filter(([, f]) => f).map(([path, f]): [string, FieldState] => [path, usableState(f)]);
+    if (!doc.fields || fields.length < known.length || fields.some(([, f], i) => f !== known[i][1])) {
+      usable = { ...usable, doc_state: { ...doc, fields: Object.fromEntries(fields) } };
+    }
+  }
+  return usable;
+}
+
+/**
  * Merge two full FieldStates of the same type (state-based propagation).
  * Mirrors Go MergeEngine.MergeField.
  */
@@ -707,7 +734,7 @@ export function mergeFieldState(
 ): FieldState {
   // Full-state carrier: pure state-based merge.
   if (change.state) {
-    return mergeFullFieldState(local, change.state);
+    return mergeFullFieldState(local, usableState(change.state));
   }
   if (local && local.type !== change.crdt_type) {
     if (onlyPathDeletes(local)) local = null;
