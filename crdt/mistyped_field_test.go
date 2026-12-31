@@ -82,34 +82,32 @@ func TestMistypedField_OwnWriteKeepsItsHistory(t *testing.T) {
 	assert.JSONEq(t, `["y","z"]`, storedElements(t, plugin), "x was removed")
 }
 
-// A peer that has the field with another type cannot hold up the changes
-// after it, and the newest type wins here too.
-func TestMistypedField_DoesNotStopASyncer(t *testing.T) {
-	carry := func(fs *FieldState) ChangeRecord {
-		return ChangeRecord{Table: "t", PK: "1", Field: "f", CRDTType: fs.Type, HLC: fs.HLC, NodeID: fs.NodeID, Value: fs.Value, State: fs}
-	}
-	for name, tc := range map[string]struct {
-		local  []*FieldState
-		pulled *FieldState
-		want   string
-	}{
-		"older":                     {[]*FieldState{setState(t, 3, "server", "x")}, lwwState(2, "b"), `["x"]`},
-		"older, from the same node": {[]*FieldState{setState(t, 3, "b", "x")}, lwwState(2, "b"), `["x"]`},
-		"newer":                     {[]*FieldState{lwwState(1, "b")}, setState(t, 3, "c", "y"), `["y"]`},
-		"newer, with a set below it": {
-			[]*FieldState{setState(t, 1, "c", "x"), lwwState(2, "b")}, setState(t, 3, "c", "y"), `["x","y"]`,
-		},
-	} {
-		t.Run(name, func(t *testing.T) {
-			plugin := cyclePlugin()
-			store(t, plugin, tc.local...)
-			up := &cannedPeer{changes: []ChangeRecord{carry(tc.pulled), goodChange(9, "b", "g")}}
-			_, err := NewSyncer(plugin, WithTransport(up), WithSyncTables("t")).Sync(t.Context())
-			require.NoError(t, err)
-			assert.JSONEq(t, tc.want, storedElements(t, plugin))
-			state, err := plugin.metadata.ReadState(t.Context(), "t", "1")
-			require.NoError(t, err)
-			assert.JSONEq(t, `"ok"`, string(state.Fields["g"].Value), "the change after it arrived")
-		})
+// A Syncer refuses a change of another type, as a push does. Taking it would
+// change the field's type under the clients of this server, and then their
+// pushes would be refused.
+func TestMistypedField_ASyncerLeavesTheFieldAlone(t *testing.T) {
+	plugin := cyclePlugin()
+	store(t, plugin, setState(t, 1, "server", "x"))
+	fs := lwwState(2, "b")
+	up := &cannedPeer{changes: []ChangeRecord{{Table: "t", PK: "1", Field: "f", CRDTType: fs.Type, HLC: fs.HLC, NodeID: "b", Value: fs.Value}}}
+	_, err := NewSyncer(plugin, WithTransport(up), WithSyncTables("t"), WithRetry(0, 0, 0)).Sync(t.Context())
+	require.ErrorContains(t, err, "cannot apply lww change onto set field")
+
+	resp, err := NewSyncController(plugin).HandlePush(t.Context(), &PushRequest{NodeID: "c", Changes: []ChangeRecord{
+		{Table: "t", PK: "1", Field: "f", CRDTType: TypeSet, HLC: applyHLC(3, "c"), NodeID: "c", SetOp: &SetOperation{Op: SetOpAdd, Elements: json.RawMessage(`["y"]`)}},
+	}})
+	require.NoError(t, err)
+	assert.Equal(t, 1, resp.Merged)
+	assert.JSONEq(t, `["x","y"]`, storedElements(t, plugin))
+}
+
+// ReadStateAt leaves out a row it cannot read, also one it can read in part.
+func TestReadStateAt_LeavesOutARowItCannotRead(t *testing.T) {
+	for _, bad := range []string{`{"type":"lww","hlc":{"ts":"1","c":0,"node":"a"},"node_id":7,"value":1}`, `{not json`} {
+		rows := newMemShadow()
+		rows.tables["t"] = map[string]*memRow{"k": {pk: "1", field: "f", node: "a", ts: 1, state: json.RawMessage(bad)}}
+		state, err := NewMetadataStore(rows).ReadStateAt(t.Context(), "t", "1", applyHLC(9, "z"))
+		require.NoError(t, err)
+		assert.Empty(t, state.Fields)
 	}
 }
