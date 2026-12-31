@@ -1,3 +1,12 @@
+## 1.10.7
+
+- fix(crdt): limit how deep a value can nest
+- fix(crdt): refuse a change of an unknown type
+- fix(crdt): repair what else a peer can send that stops others
+- fix(crdt): repair set, counter and document states with missing parts
+- fix(crdt): refuse malformed list changes and read damaged state safely
+- fix(crdt): give the same result whatever order edits arrive in (#60)
+
 ## 1.10.3
 
 - fix(crdt): track model writes and preserve sync ordering
