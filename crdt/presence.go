@@ -49,8 +49,11 @@ func NewPresenceManager(ttl time.Duration, onChange func(PresenceEvent), logger 
 }
 
 // Update upserts a presence entry for the given node and topic. Returns
-// the resulting event ("join" for new entries, "update" for existing).
+// the resulting event ("join" for new entries, "update" for existing). Data
+// that nests more than 500 levels deep is stored as null, because it would
+// keep everybody from reading the topic.
 func (pm *PresenceManager) Update(update PresenceUpdate) PresenceEvent {
+	update.Data = shallowValue(update.Data)
 	pm.mu.Lock()
 	event := pm.updateLocked(update)
 	pm.mu.Unlock()
@@ -92,7 +95,7 @@ func (pm *PresenceManager) patch(update PresenceUpdate) (PresenceEvent, error) {
 	for key, value := range patch {
 		data[key] = value
 	}
-	raw, err := json.Marshal(data)
+	raw, err := marshalValue(data)
 	if err != nil {
 		pm.mu.Unlock()
 		return PresenceEvent{}, fmt.Errorf("crdt: encode presence patch: %w", err)

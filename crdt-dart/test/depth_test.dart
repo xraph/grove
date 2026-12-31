@@ -153,6 +153,11 @@ void main() {
     Object? shown(int levels) =>
         _shown(_pull({'crdt_type': 'lww', 'value': _nested(levels)}));
     expect(shown(_limit + 1), isNull);
+    final second = _pull({
+      'crdt_type': 'lww',
+      'value': [1, _nested(_limit)],
+    });
+    expect(_shown(second), isNull, reason: 'not only the first item counts');
     final state = FieldState.fromJson(
       _field('lww', {'value': _nested(_limit + 1)}),
     );

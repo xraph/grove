@@ -28,6 +28,12 @@ func TestNestsDeeper(t *testing.T) {
 	assert.True(t, tooDeep([]byte(`["\\",`+nested(maxValueDepth)+`]`)), "after a string that ends in a backslash")
 }
 
+// TypeScript and Dart have the same numbers, and their tests spell them out.
+func TestDepth_TheLimitsAreTheSameInEveryLanguage(t *testing.T) {
+	assert.Equal(t, 500, maxValueDepth)
+	assert.Equal(t, 100, maxPathParts)
+}
+
 func deepOp(typ, body string) string {
 	return fmt.Sprintf(`{"table":"notes","pk":"1","field":"f","crdt_type":%q,"hlc":{"ts":"5","c":0,"node":"a"},"node_id":"a",%s}`, typ, body)
 }
@@ -37,6 +43,10 @@ func deepRequest(p *Plugin, path, body string) *httptest.ResponseRecorder {
 	NewHTTPHandler(p).ServeHTTP(w, httptest.NewRequestWithContext(context.Background(), http.MethodPost, path, strings.NewReader(body)))
 	return w
 }
+
+// Go visits the attributes in any order, so a check that forgets the deep one
+// is found out by the many others.
+const manyAttrs = `,"c":1,"d":1,"e":1,"f":1,"g":1,"h":1,"i":1,"j":1,"k":1,"l":1`
 
 // A value that is stored but cannot be sent would keep every pull of its
 // table from being answered.
@@ -58,6 +68,9 @@ func TestDepth_APushThatIsTooDeepIsRefused(t *testing.T) {
 		},
 		"text attribute": func(over int) string {
 			return deepOp("text", `"text_op":{"op":"format","spans":[],"attrs":{"b":`+nested(maxValueDepth+over)+`}}`)
+		},
+		"one of many text attributes": func(over int) string {
+			return deepOp("text", `"text_op":{"op":"format","spans":[],"attrs":{"b":`+nested(maxValueDepth+over)+manyAttrs+`}}`)
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -168,6 +181,73 @@ func TestDepth_ADeepCopyNextToAStateIsNoReasonToRefuse(t *testing.T) {
 	assert.Equal(t, int64(2), CounterFromFieldState(fs).Value())
 }
 
+// A document can have a field called "path" with any text in it, such as an
+// SVG path. The copy of the document next to its state then looks like an
+// operation with a path that is too long, and so does a plain value.
+func TestDepth_APathInAValueIsNotADocumentPath(t *testing.T) {
+	svg := "M" + strings.Repeat("1.5 2.5 ", maxPathParts)
+	hub, _ := newMemPlugin(t)
+	for field, typ := range map[string]string{"doc": "document", "plain": "lww"} {
+		require.NoError(t, hub.AfterMutation(t.Context(), crdtQC(hook.OpUpdate, "1", map[string]string{field: typ}), map[string]any{field: map[string]any{"path": svg, "value": 1}}, nil))
+	}
+	w := deepRequest(hub, "/pull", `{"tables":["notes"],"node_id":"z"}`)
+	var pulled PullResponse
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &pulled))
+	require.Len(t, pulled.Changes, 2)
+
+	edge, _ := newMemPlugin(t)
+	_, err := NewSyncer(edge, WithTransport(&cannedPeer{changes: pulled.Changes}), WithSyncTables("notes"), WithRetry(0, 0, 0)).Sync(t.Context())
+	require.NoError(t, err)
+	st, err := edge.Inspect(t.Context(), "notes", "1")
+	require.NoError(t, err)
+	assert.Equal(t, svg, st.Fields["doc"].DocState.Resolve()["path"])
+
+	other, _ := newMemPlugin(t)
+	w = deepRequest(other, "/push", `{"node_id":"b","changes":`+mustJSON(t, pulled.Changes)+`}`)
+	assert.Equal(t, http.StatusOK, w.Code, w.Body)
+}
+
+// The copy of a value at the limit is one level deeper than the value, so
+// reading leaves it out. That must not look like a change.
+func TestDepth_AChangeAtTheLimitIsWrittenOnce(t *testing.T) {
+	path := strings.TrimSuffix(strings.Repeat("p.", maxPathParts), ".")
+	inDocument := func(typ, body string) string {
+		return deepOp("document", `"state":{"type":"document","hlc":{"ts":"5","c":0,"node":"a"},"node_id":"a",`+nestedMalformed(typ, body)+`}`)
+	}
+	item := `"list_state":{"nodes":{"HLC{ts:1 c:0 node:a}":` + misplacedNode(1, 0, nested(maxValueDepth), "") + `}}`
+	for name, op := range map[string]string{
+		"register":           deepOp("lww", `"value":`+nested(maxValueDepth)),
+		"set":                deepOp("set", `"set_op":{"op":"add","elements":[`+nested(maxValueDepth)+`]}`),
+		"list":               deepOp("list", `"list_op":{"op":"insert","value":`+nested(maxValueDepth)+`}`),
+		"document":           deepOp("document", `"value":{"path":"p","value":`+nested(maxValueDepth)+`}`),
+		"document path":      deepOp("document", `"value":{"path":"`+path+`","value":`+nested(maxValueDepth)+`}`),
+		"list in a document": inDocument("list", item),
+		"copy in a document": inDocument("list", `"value":[`+nested(maxValueDepth)+`],`+item),
+	} {
+		t.Run(name, func(t *testing.T) {
+			hub, rows := newMemPlugin(t)
+			edge, edgeRows := newMemPlugin(t)
+			for range 3 {
+				w := deepRequest(hub, "/push", `{"node_id":"a","changes":[`+op+`]}`)
+				require.Equal(t, http.StatusOK, w.Code, w.Body)
+				w = deepRequest(hub, "/pull", `{"tables":["notes"],"node_id":"z"}`)
+				var pulled PullResponse
+				require.NoError(t, json.Unmarshal(w.Body.Bytes(), &pulled))
+				require.Len(t, pulled.Changes, 1)
+				_, err := NewSyncer(edge, WithTransport(&cannedPeer{changes: pulled.Changes}), WithSyncTables("notes"), WithRetry(0, 0, 0)).Sync(t.Context())
+				require.NoError(t, err)
+			}
+			assert.Equal(t, 1, rows.writes)
+			assert.Equal(t, 1, edgeRows.writes)
+		})
+	}
+}
+
+func TestSameFieldState_TakesADocumentWithAMissingField(t *testing.T) {
+	doc := &FieldState{Type: TypeDocument, DocState: &DocumentCRDTState{Fields: map[string]*FieldState{"gone": nil}}}
+	assert.True(t, sameFieldState(doc, doc))
+}
+
 // The server's own write reports it, as nobody would get the value.
 func TestDepth_AnOwnWriteThatIsTooDeepIsAnError(t *testing.T) {
 	deep := json.RawMessage(nested(maxValueDepth + 1))
@@ -179,7 +259,9 @@ func TestDepth_AnOwnWriteThatIsTooDeepIsAnError(t *testing.T) {
 		err := p.AfterMutation(t.Context(), crdtQC(hook.OpUpdate, "1", map[string]string{"f": typ}), map[string]any{"f": value}, nil)
 		assert.ErrorIs(t, err, errTooDeep, typ)
 	}
-	_, err := marshalValue(func() {})
+	_, err := NewLWWRegister(deep, applyHLC(1, "a"), "a")
+	require.ErrorIs(t, err, errTooDeep)
+	_, err = marshalValue(func() {})
 	require.Error(t, err)
 	assert.ErrorIs(t, NewDocumentCRDTState().SetField(strings.Repeat("p.", maxPathParts), 1, applyHLC(1, "a"), "a"), errPathTooLong)
 }
@@ -192,6 +274,56 @@ func TestDepth_PresenceThatIsTooDeepIsRefused(t *testing.T) {
 	require.ErrorIs(t, err, errTooDeep)
 	_, err = ctrl.HandlePresenceUpdate(t.Context(), &PresenceUpdate{NodeID: "a", Topic: "room", Data: json.RawMessage(nested(maxValueDepth))})
 	require.NoError(t, err)
+}
+
+// One of these would keep everybody from listing the rooms or from reading who
+// is in one.
+func TestDepth_RoomsRefuseWhatIsTooDeep(t *testing.T) {
+	p, _ := newMemPlugin(t)
+	ctrl := NewSyncController(p, WithPresenceEnabled(true), WithRoomManager(true))
+	t.Cleanup(ctrl.Close)
+	rooms, sync := RoomHTTPHandler(ctrl.Rooms()), NewHTTPHandler(p, WithPresenceEnabled(true))
+	do := func(h http.Handler, method, path, body string) *httptest.ResponseRecorder {
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, httptest.NewRequestWithContext(t.Context(), method, path, strings.NewReader(body)))
+		return w
+	}
+	for _, levels := range []int{maxValueDepth, maxValueDepth + 1, 9998} {
+		want := func(ok int) int {
+			if levels > maxValueDepth {
+				return http.StatusUnprocessableEntity
+			}
+			return ok
+		}
+		id, value := fmt.Sprint("r", levels), nested(levels)
+		assert.Equal(t, want(http.StatusCreated), do(rooms, "POST", "/rooms", `{"id":"`+id+`","metadata":`+value+`}`).Code)
+		assert.Equal(t, http.StatusCreated, do(rooms, "POST", "/rooms", `{"id":"room"}`).Code)
+		assert.Equal(t, want(http.StatusNoContent), do(rooms, "PUT", "/rooms/room/metadata", value).Code)
+		assert.Equal(t, want(http.StatusOK), do(rooms, "POST", "/rooms/room/join", `{"node_id":"`+id+`","data":`+value+`}`).Code)
+		assert.Equal(t, want(http.StatusOK), do(sync, "POST", "/presence", `{"node_id":"b","topic":"room","data":`+value+`}`).Code)
+
+		err := ctrl.Rooms().SetRoomMetadata("room", json.RawMessage(value))
+		_, patchErr := ctrl.presence.Patch(PresenceUpdate{NodeID: "c", Topic: "room", Data: json.RawMessage(`{"extra":` + value[1:len(value)-1] + `}`)})
+		if levels > maxValueDepth {
+			require.ErrorIs(t, err, errTooDeep)
+			require.ErrorIs(t, patchErr, errTooDeep)
+		} else {
+			require.NoError(t, err)
+			require.NoError(t, patchErr)
+		}
+		ctrl.presence.Update(PresenceUpdate{NodeID: "d", Topic: "room", Data: json.RawMessage(value)})
+	}
+	for _, path := range []string{"/rooms", "/rooms?type=x", "/rooms/room", "/rooms/room/participants"} {
+		w := do(rooms, "GET", path, "")
+		assert.Equal(t, http.StatusOK, w.Code, path)
+		assert.True(t, json.Valid(w.Body.Bytes()), path)
+	}
+	assert.Equal(t, http.StatusConflict, depthErrorStatus(assert.AnError, http.StatusConflict))
+	for _, state := range ctrl.presence.Get("room") {
+		if state.NodeID == "d" {
+			assert.Equal(t, "null", string(state.Data), "Update cannot refuse it")
+		}
+	}
 }
 
 func TestFieldState_ReportsWhatItCannotRead(t *testing.T) {

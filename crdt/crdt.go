@@ -143,6 +143,20 @@ func (fs *FieldState) dropDeepValue() {
 	}
 }
 
+// dropDeepValues does the same for a state built in memory, with the fields of
+// every document in it.
+func (fs *FieldState) dropDeepValues() {
+	fs.dropDeepValue()
+	if fs.DocState == nil {
+		return
+	}
+	for _, field := range fs.DocState.Fields {
+		if field != nil {
+			field.dropDeepValues()
+		}
+	}
+}
+
 // ChangeRecord represents a single field-level change for sync transport.
 type ChangeRecord struct {
 	Table     string          `json:"table"`

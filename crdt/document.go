@@ -111,7 +111,8 @@ func (d *DocumentCRDTState) SetField(path string, value any, clock HLC, nodeID s
 }
 
 // SetFieldState sets a field at the given path with an explicit FieldState.
-// Use this for non-LWW types (counters, sets, lists).
+// Use this for non-LWW types (counters, sets, lists). A path can have 100
+// parts: reading the state again leaves out a field with more.
 func (d *DocumentCRDTState) SetFieldState(path string, fs *FieldState) {
 	if d.Fields == nil {
 		d.Fields = make(map[string]*FieldState)

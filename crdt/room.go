@@ -184,6 +184,10 @@ func (rm *RoomManager) CreateRoom(ctx context.Context, id, roomType string, opts
 		opt(room)
 	}
 
+	if tooDeep(room.Metadata) {
+		rm.mu.Unlock()
+		return nil, errTooDeep
+	}
 	if rm.validation != nil {
 		if err := rm.validation.ValidateRoomMetadata(room.Metadata); err != nil {
 			rm.mu.Unlock()
@@ -271,6 +275,9 @@ func (rm *RoomManager) JoinRoom(ctx context.Context, roomID, nodeID string, data
 		if err := rm.validation.ValidatePresenceData(data); err != nil {
 			return err
 		}
+	}
+	if tooDeep(data) {
+		return errTooDeep
 	}
 	rm.mu.Lock()
 
@@ -397,7 +404,7 @@ func (rm *RoomManager) SetRoomMetadata(roomID string, metadata any) error {
 		return fmt.Errorf("crdt: room %s not found", roomID)
 	}
 
-	raw, err := json.Marshal(metadata)
+	raw, err := marshalValue(metadata)
 	if err != nil {
 		return fmt.Errorf("crdt: marshal metadata: %w", err)
 	}
@@ -497,8 +504,7 @@ func RoomHTTPHandler(rm *RoomManager) http.Handler {
 		} else {
 			rooms = rm.ListRooms()
 		}
-		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(rooms) //nolint:errcheck // HTTP response write
+		writeResponse(w, rooms)
 	})
 
 	// Get room info.
@@ -509,8 +515,7 @@ func RoomHTTPHandler(rm *RoomManager) http.Handler {
 			writeError(w, http.StatusNotFound, "room not found")
 			return
 		}
-		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(info) //nolint:errcheck // HTTP response write
+		writeResponse(w, info)
 	})
 
 	// Create a room.
@@ -544,12 +549,10 @@ func RoomHTTPHandler(rm *RoomManager) http.Handler {
 
 		room, err := rm.CreateRoom(r.Context(), req.ID, req.Type, opts...)
 		if err != nil {
-			writeError(w, http.StatusInternalServerError, err.Error())
+			writeError(w, depthErrorStatus(err, http.StatusInternalServerError), err.Error())
 			return
 		}
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusCreated)
-		json.NewEncoder(w).Encode(room) //nolint:errcheck // HTTP response write
+		writeResponseStatus(w, http.StatusCreated, room)
 	})
 
 	// Join a room.
@@ -569,13 +572,12 @@ func RoomHTTPHandler(rm *RoomManager) http.Handler {
 		}
 
 		if err := rm.JoinRoom(r.Context(), id, req.NodeID, req.Data); err != nil {
-			writeError(w, http.StatusConflict, err.Error())
+			writeError(w, depthErrorStatus(err, http.StatusConflict), err.Error())
 			return
 		}
 
 		info := rm.GetRoomInfo(id)
-		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(info) //nolint:errcheck // HTTP response write
+		writeResponse(w, info)
 	})
 
 	// Leave a room.
@@ -635,6 +637,10 @@ func RoomHTTPHandler(rm *RoomManager) http.Handler {
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}
+		if tooDeep(metadata) {
+			writeError(w, http.StatusUnprocessableEntity, errTooDeep.Error())
+			return
+		}
 
 		rm.mu.Lock()
 		room, ok := rm.rooms[id]
@@ -657,8 +663,7 @@ func RoomHTTPHandler(rm *RoomManager) http.Handler {
 		if participants == nil {
 			participants = []PresenceState{}
 		}
-		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(participants) //nolint:errcheck // HTTP response write
+		writeResponse(w, participants)
 	})
 
 	return mux

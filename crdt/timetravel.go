@@ -312,8 +312,7 @@ func (c *SyncController) httpHandleHistory(w http.ResponseWriter, r *http.Reques
 			writeError(w, http.StatusInternalServerError, err.Error())
 			return
 		}
-		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(resp) //nolint:errcheck // HTTP response write
+		writeResponse(w, resp)
 		return
 	}
 
@@ -328,8 +327,7 @@ func (c *SyncController) httpHandleHistory(w http.ResponseWriter, r *http.Reques
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(resp) //nolint:errcheck // HTTP response write
+	writeResponse(w, resp)
 }
 
 func (c *SyncController) httpHandleFieldHistory(w http.ResponseWriter, r *http.Request) {
@@ -354,8 +352,7 @@ func (c *SyncController) httpHandleFieldHistory(w http.ResponseWriter, r *http.R
 			writeError(w, http.StatusInternalServerError, err.Error())
 			return
 		}
-		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(resp) //nolint:errcheck // HTTP response write
+		writeResponse(w, resp)
 		return
 	}
 
@@ -369,6 +366,5 @@ func (c *SyncController) httpHandleFieldHistory(w http.ResponseWriter, r *http.R
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(resp) //nolint:errcheck // HTTP response write
+	writeResponse(w, resp)
 }

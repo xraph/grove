@@ -62,12 +62,19 @@ describe.each(states)("a %s", (_, type, body, left) => {
 
 it("a register sent as a value is null when it is nested too deep", () => {
   expect(pull({ crdt_type: "lww", value: nested(LIMIT + 1) }).getDocument("t", "1")!.f).toBeNull();
+  expect(pull({ crdt_type: "lww", value: [1, nested(LIMIT)] }).getDocument("t", "1")!.f).toBeNull();
   expect(pull({ crdt_type: "lww", value: nested(LIMIT) }).getDocument("t", "1")!.f).toEqual(nested(LIMIT));
 });
 
 it("a text keeps its other attributes", () => {
   const store = pull({ crdt_type: "text", state: field("text", text(nested(LIMIT + 1))) });
   expect(store.getTextDelta("t", "1", "f")).toEqual([{ insert: "abc", attributes: { i: true } }, { insert: "d" }]);
+});
+
+it("every fragment of a text loses its deep attributes", () => {
+  const frag = (start: number) => ({ origin: h(1), start, content: "x", length: 1, parent: { origin: h(0, ""), offset: 0 }, attrs: { b: { value: nested(LIMIT + 1), hlc: h(1), node_id: "a" } } });
+  const store = pull({ crdt_type: "text", state: field("text", { text_state: { frags: { [key(1)]: [0, 1, 2, 3].map(frag) } } }) });
+  expect(store.getTextDelta("t", "1", "f")).toEqual([{ insert: "xxxx" }]);
 });
 
 it("a document leaves out a path with too many parts", () => {

@@ -66,6 +66,10 @@ func (d *Document) Delete(ctx context.Context, path string) error {
 // SetCounter sets a counter field at the given path, incrementing by delta.
 // If the path does not yet have a counter, a new PNCounterState is created.
 func (d *Document) SetCounter(ctx context.Context, path string, delta int64) error {
+	if err := checkField(path, nil); err != nil {
+		return err
+	}
+
 	state, err := d.load(ctx)
 	if err != nil {
 		return err
@@ -101,6 +105,14 @@ func (d *Document) SetCounter(ctx context.Context, path string, delta int64) err
 // Use this for advanced use cases where you need to set a specific
 // CRDT type (counter, set, list) at a document path.
 func (d *Document) SetFieldState(ctx context.Context, path string, fs *crdt.FieldState) error {
+	var value any
+	if fs != nil && fs.Type == crdt.TypeLWW {
+		value = fs.Value
+	}
+	if err := checkField(path, value); err != nil {
+		return err
+	}
+
 	state, err := d.load(ctx)
 	if err != nil {
 		return err
@@ -109,6 +121,15 @@ func (d *Document) SetFieldState(ctx context.Context, path string, fs *crdt.Fiel
 	state.SetFieldState(path, fs)
 
 	return saveState(ctx, &d.crdtBase, state)
+}
+
+// checkField reports a path or a value that crdt leaves out when it reads the
+// document again. SetField knows the limits.
+func checkField(path string, value any) error {
+	if err := crdt.NewDocumentCRDTState().SetField(path, value, crdt.HLC{}, ""); err != nil {
+		return fmt.Errorf("kvcrdt: doc set %s: %w", path, err)
+	}
+	return nil
 }
 
 // Resolve returns the full document as a nested map by materializing all

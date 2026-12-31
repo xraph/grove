@@ -28,17 +28,12 @@ func (m *Map) Set(ctx context.Context, field string, value any) error {
 	}
 
 	hlc := m.now()
-	raw, err := json.Marshal(value)
+	reg, err := crdt.NewLWWRegister(value, hlc, m.nodeID)
 	if err != nil {
 		return fmt.Errorf("kvcrdt: map set: encode %s: %w", field, err)
 	}
 
-	state.Fields[field] = &crdt.FieldState{
-		Type:   crdt.TypeLWW,
-		HLC:    hlc,
-		NodeID: m.nodeID,
-		Value:  raw,
-	}
+	state.Fields[field] = reg.ToFieldState()
 
 	return saveState(ctx, &m.crdtBase, state)
 }

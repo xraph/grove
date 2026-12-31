@@ -1,8 +1,11 @@
 package crdt
 
 import (
+	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net/http"
 	"strings"
 )
 
@@ -23,8 +26,8 @@ var errPathTooLong = fmt.Errorf("crdt: document path has more than %d parts", ma
 // nestsDeeper reports whether raw, which is valid JSON, nests arrays and
 // objects more than limit levels deep.
 func nestsDeeper(raw []byte, limit int) bool {
-	if len(raw) <= 2*limit {
-		return false // Every level takes two bytes.
+	if bytes.Count(raw, []byte("["))+bytes.Count(raw, []byte("{")) <= limit {
+		return false // The usual case, and much faster than the loop.
 	}
 	depth, inString := 0, false
 	for i := 0; i < len(raw); i++ {
@@ -58,6 +61,15 @@ func shallowValue(raw json.RawMessage) json.RawMessage {
 
 func pathTooLong(path string) bool { return strings.Count(path, ".") >= maxPathParts }
 
+// depthErrorStatus is the HTTP status for an error: 422 when a value was too
+// deep, which no retry changes, and other when it was something else.
+func depthErrorStatus(err error, other int) int {
+	if errors.Is(err, errTooDeep) {
+		return http.StatusUnprocessableEntity
+	}
+	return other
+}
+
 // marshalValue encodes a value this server writes itself.
 func marshalValue(value any) (json.RawMessage, error) {
 	raw, err := json.Marshal(value)
@@ -69,13 +81,17 @@ func marshalValue(value any) (json.RawMessage, error) {
 
 // checkDepth reports whether a change carries a value that is nested too deep,
 // or a document path with too many parts. A full state is not checked: reading
-// it already left out what is too deep.
+// it already left out what is too deep. The value next to it is only a copy of
+// what it holds, and in a document that copy can have any field, "path" too.
 func (c *ChangeRecord) checkDepth() error {
+	if c.State != nil {
+		return nil
+	}
 	limit := maxValueDepth
 	if c.CRDTType == TypeDocument {
 		limit++ // The value is in an object with its path.
 	}
-	deep := nestsDeeper(c.Value, limit) && c.State == nil
+	deep := nestsDeeper(c.Value, limit)
 	if c.SetOp != nil {
 		deep = deep || nestsDeeper(c.SetOp.Elements, maxValueDepth+1)
 	}

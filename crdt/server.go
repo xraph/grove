@@ -695,6 +695,7 @@ func sameFieldState(local, merged *FieldState) bool {
 	if local == nil || merged == nil {
 		return false
 	}
+	merged.dropDeepValues() // As reading it did to local.
 	a, err := json.Marshal(local)
 	if err != nil {
 		return false
@@ -1044,7 +1045,7 @@ func (c *SyncController) httpHandlePresenceUpdate(w http.ResponseWriter, r *http
 
 	event, err := c.HandlePresenceUpdate(r.Context(), &update)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeError(w, depthErrorStatus(err, http.StatusInternalServerError), err.Error())
 		return
 	}
 
@@ -1069,13 +1070,16 @@ func (c *SyncController) httpHandleGetPresence(w http.ResponseWriter, r *http.Re
 
 // writeResponse answers with v, or with a 500 when it cannot be encoded. An
 // empty 200 would look like a success.
-func writeResponse(w http.ResponseWriter, v any) {
+func writeResponse(w http.ResponseWriter, v any) { writeResponseStatus(w, http.StatusOK, v) }
+
+func writeResponseStatus(w http.ResponseWriter, status int, v any) {
 	body, err := json.Marshal(v)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, fmt.Sprintf("crdt: encode response: %v", err))
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
 	_, _ = w.Write(append(body, '\n')) //nolint:errcheck // HTTP response write
 }
 
