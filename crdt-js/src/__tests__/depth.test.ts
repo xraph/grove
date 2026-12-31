@@ -15,6 +15,18 @@ const nested = (levels: number): unknown => {
   for (let i = 1; i < levels; i++) v = i % 2 ? [v] : { a: v };
   return v;
 };
+/** What nested() makes, as JSON. JSON.stringify can run out of stack for it in Node 22. */
+const nestedJSON = (v: unknown): string => {
+  let open = "";
+  let close = "";
+  for (let next = v; next !== undefined; ) {
+    const isList = Array.isArray(next);
+    open += isList ? "[" : '{"a":';
+    close = (isList ? "]" : "}") + close;
+    next = isList ? (next as unknown[])[0] : (next as { a: unknown }).a;
+  }
+  return open + close;
+};
 const LIMIT = 500;
 const lww = (value: unknown) => ({ type: "lww", hlc: h(1), node_id: "a", value });
 const node = (ts: number, value: unknown) => ({ id: h(ts), node_id: "a", parent_id: h(ts - 1), value });
@@ -33,7 +45,7 @@ const counter = (value: unknown) => ({ value, counter_state: { inc: { a: 2 }, de
 const states: [string, string, (deep: unknown) => object, unknown][] = [
   ["register", "lww", (value) => ({ value }), null],
   ["list item", "list", list, [null, "y"]],
-  ["set element", "set", (v) => ({ set_state: { entries: { [JSON.stringify(v)]: [{ node: "a", hlc: h(1) }], '"b"': [{ node: "a", hlc: h(1) }] }, removed: {} } }), ["b"]],
+  ["set element", "set", (v) => ({ set_state: { entries: { [nestedJSON(v)]: [{ node: "a", hlc: h(1) }], '"b"': [{ node: "a", hlc: h(1) }] }, removed: {} } }), ["b"]],
   ["document field", "document", (v) => ({ doc_state: { fields: { p: lww(v) } } }), { p: null }],
   ["copy of a value", "counter", counter, 2],
   ["copy in a document", "document", (v) => ({ doc_state: { fields: { p: { type: "counter", hlc: h(1), node_id: "a", ...counter(v) } } } }), { p: 2 }],
@@ -59,6 +71,10 @@ describe.each(states)("a %s", (_, type, body, left) => {
     const fs = field(type, body(nested(LIMIT)));
     expect(usableState(fs)).toBe(fs);
   });
+});
+
+it("the test's own JSON is the same as JSON.stringify makes", () => {
+  for (const levels of [1, 2, 3, LIMIT]) expect(nestedJSON(nested(levels))).toBe(JSON.stringify(nested(levels)));
 });
 
 it("a register sent as a value is null when it is nested too deep", () => {
