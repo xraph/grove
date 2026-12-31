@@ -72,7 +72,7 @@ export function compactSetState(
 ): { state: ORSetState; dropped: number } {
   if (hlcIsZero(before)) return { state, dropped: 0 };
 
-  const entries: Record<string, ORSetTag[]> = {};
+  const entries: [string, ORSetTag[]][] = [];
   const removed = { ...state.removed };
   let dropped = 0;
 
@@ -86,10 +86,10 @@ export function compactSetState(
       }
       kept.push(tag);
     }
-    if (kept.length > 0) entries[elem] = kept;
+    if (kept.length > 0) entries.push([elem, kept]);
   }
 
-  return dropped === 0 ? { state, dropped: 0 } : { state: { entries, removed }, dropped };
+  return dropped === 0 ? { state, dropped: 0 } : { state: { entries: Object.fromEntries(entries), removed }, dropped };
 }
 
 /**
@@ -164,30 +164,30 @@ export function compactDocument(
 ): { doc: DocumentState; dropped: number } {
   if (hlcIsZero(before)) return { doc, dropped: 0 };
 
-  const fields: Record<string, FieldState> = {};
+  const fields: [string, FieldState][] = [];
   let dropped = 0;
 
   for (const [name, fs] of Object.entries(doc.fields)) {
     if (fs.type === "list" && fs.list_state) {
       const r = compactListState(fs.list_state, before);
       dropped += r.dropped;
-      fields[name] = r.dropped ? { ...fs, list_state: r.state } : fs;
+      fields.push([name, r.dropped ? { ...fs, list_state: r.state } : fs]);
     } else if (fs.type === "set" && fs.set_state) {
       const r = compactSetState(fs.set_state, before);
       dropped += r.dropped;
-      fields[name] = r.dropped ? { ...fs, set_state: r.state } : fs;
+      fields.push([name, r.dropped ? { ...fs, set_state: r.state } : fs]);
     } else if (fs.type === "text" && fs.text_state) {
       const r = compactTextState(fs.text_state, before);
       dropped += r.dropped;
-      fields[name] = r.dropped ? { ...fs, text_state: r.state } : fs;
+      fields.push([name, r.dropped ? { ...fs, text_state: r.state } : fs]);
     } else if (fs.type === "document" && fs.doc_state) {
       const r = compactDocumentState(fs.doc_state, before);
       dropped += r.dropped;
-      fields[name] = r.dropped ? { ...fs, doc_state: r.state } : fs;
+      fields.push([name, r.dropped ? { ...fs, doc_state: r.state } : fs]);
     } else {
-      fields[name] = fs;
+      fields.push([name, fs]);
     }
   }
 
-  return dropped === 0 ? { doc, dropped: 0 } : { doc: { ...doc, fields }, dropped };
+  return dropped === 0 ? { doc, dropped: 0 } : { doc: { ...doc, fields: Object.fromEntries(fields) }, dropped };
 }

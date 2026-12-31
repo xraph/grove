@@ -37,6 +37,7 @@ import type { ReactNode } from "react";
 import { CRDTClient } from "./client.js";
 import { CollaborationSession } from "./collaboration.js";
 import type { CollaborationOptions } from "./collaboration.js";
+import { ownEntry } from "./immutable.js";
 import { CRDTStore } from "./store.js";
 import { SyncEngine } from "./sync.js";
 import {
@@ -72,6 +73,14 @@ import type {
 const EMPTY_ARRAY: never[] = Object.freeze([]) as never[];
 const EMPTY_HLC_ARRAY: HLC[] = Object.freeze([]) as unknown as HLC[];
 const EMPTY_OBJECT: Record<string, never> = Object.freeze({}) as Record<string, never>;
+
+/**
+ * A field of a resolved record. A plugin may compute one with a getter, which
+ * the record inherits. A name that every object has must be the record's own.
+ */
+function readField(doc: Record<string, unknown> | null, field: string): unknown {
+  return field in Object.prototype ? ownEntry(doc ?? undefined, field) : doc?.[field];
+}
 
 // --- Context ---
 
@@ -433,7 +442,7 @@ export function useLWW<T = unknown>(
     (cb) => store.subscribeDocument(table, pk, cb),
     () => {
       const doc = store.getDocument<Record<string, unknown>>(table, pk);
-      return doc ? (doc[field] as T | undefined) ?? null : null;
+      return doc ? (readField(doc, field) as T | undefined) ?? null : null;
     },
     () => null
   );
@@ -777,7 +786,7 @@ export function useNestedDocument<T = Record<string, unknown>>(
     (cb) => store.subscribeDocument(table, pk, cb),
     () => {
       const doc = store.getDocument<Record<string, unknown>>(table, pk);
-      return (doc?.[field] ?? EMPTY_OBJECT) as T;
+      return (readField(doc, field) ?? EMPTY_OBJECT) as T;
     },
     () => EMPTY_OBJECT as T
   );

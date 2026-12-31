@@ -28,14 +28,12 @@ import { HybridClock, hlcString, hlcIsZero, hlcAfter } from "./hlc.js";
 import { compactDocument } from "./compact.js";
 import {
   mergeFieldState,
-  counterValue,
   setElements,
-  listElements,
   listEntries,
   listNode,
   listOpNodes,
   listNodeIds,
-  documentResolve,
+  resolveFields,
   tagKey,
   setElementKey,
   canonicalSetState,
@@ -54,7 +52,7 @@ import {
   textRefAt,
   textIndexOf,
 } from "./text.js";
-import { withEntry } from "./immutable.js";
+import { ownEntry, withEntry } from "./immutable.js";
 import { MemoryStorage } from "./storage.js";
 import { UndoManager } from "./undo.js";
 import type { UndoEntry } from "./undo.js";
@@ -100,7 +98,7 @@ export interface StateSnapshot {
  */
 function normalizeHLCKeys(doc: DocumentState): void {
   for (const fs of Object.values(doc.fields)) {
-    const nodes = fs.list_state?.nodes;
+    const nodes = fs?.list_state?.nodes;
     if (!nodes) continue;
     for (const [key, node] of listEntries(fs.list_state)) {
       const canonical = hlcString(node.id);
@@ -110,6 +108,20 @@ function normalizeHLCKeys(doc: DocumentState): void {
       }
     }
   }
+}
+
+/**
+ * The record without the fields that have no clock, which nothing can merge.
+ * After a path delete in a field with a name like "__proto__", older versions
+ * could save such a field, and then the whole store did not load.
+ *
+ * It comes back when its history is pulled again, as it is after a restart,
+ * or with the next change to it.
+ */
+function timedFields(doc: DocumentState): DocumentState {
+  const fields = Object.entries(doc?.fields ?? {});
+  if (fields.every(([, fs]) => fs?.hlc)) return doc;
+  return { ...doc, fields: Object.fromEntries(fields.filter(([, fs]) => fs?.hlc)) };
 }
 
 /**
@@ -488,7 +500,7 @@ export class CRDTStore {
     const hlc = this.clock.now();
     // Name the observed tags so the remove is exact everywhere (true
     // observed-remove semantics; receivers don't guess by HLC).
-    const stored = this.getDoc(table, pk)?.fields[field]?.set_state;
+    const stored = this.fieldOf(table, pk, field)?.set_state;
     const setState = stored ? canonicalSetState(stored) : undefined;
     const tags = elements.flatMap(
       (elem) => setState?.entries[setElementKey(elem)] ?? []
@@ -608,7 +620,7 @@ export class CRDTStore {
     const hit = byField.get(field);
     if (hit) return hit;
 
-    const fs = doc.fields[field];
+    const fs = ownEntry(doc.fields, field);
     const ids = fs?.list_state ? listNodeIds(fs.list_state) : EMPTY_HLCS;
     byField.set(field, ids);
     return ids;
@@ -618,7 +630,7 @@ export class CRDTStore {
 
   /** Current text state for a field, without creating anything. */
   private textStateOf(table: string, pk: string, field: string): TextState {
-    const fs = this.getDoc(table, pk)?.fields[field];
+    const fs = this.fieldOf(table, pk, field);
     return fs?.type === "text" && fs.text_state ? fs.text_state : newTextState();
   }
 
@@ -725,7 +737,7 @@ export class CRDTStore {
 
   /** Visible text of a text field ("" when absent). */
   getText(table: string, pk: string, field: string): string {
-    const fs = this.getDoc(table, pk)?.fields[field];
+    const fs = this.fieldOf(table, pk, field);
     if (!fs?.text_state) return "";
     return textValue(fs.text_state);
   }
@@ -739,7 +751,7 @@ export class CRDTStore {
     const hit = byField.get(field);
     if (hit) return hit;
 
-    const fs = doc.fields[field];
+    const fs = ownEntry(doc.fields, field);
     const delta = fs?.text_state ? textDelta(fs.text_state) : EMPTY_DELTA;
     byField.set(field, delta);
     return delta;
@@ -750,14 +762,14 @@ export class CRDTStore {
    * position that survives concurrent edits (cursor anchoring).
    */
   getTextRefAt(table: string, pk: string, field: string, index: number): TextRef | null {
-    const fs = this.getDoc(table, pk)?.fields[field];
+    const fs = this.fieldOf(table, pk, field);
     if (!fs?.text_state) return null;
     return textRefAt(fs.text_state, index);
   }
 
   /** Current visible index of a stable text address. */
   getTextIndexOf(table: string, pk: string, field: string, ref: TextRef): number | null {
-    const fs = this.getDoc(table, pk)?.fields[field];
+    const fs = this.fieldOf(table, pk, field);
     if (!fs?.text_state) return null;
     return textIndexOf(fs.text_state, ref);
   }
@@ -998,8 +1010,8 @@ export class CRDTStore {
         return [next({ crdt_type: "lww", value: prev?.value ?? null })];
 
       case "counter": {
-        const dInc = (change.counter_delta?.inc ?? 0) - (prev?.counter_state?.inc[change.node_id] ?? 0);
-        const dDec = (change.counter_delta?.dec ?? 0) - (prev?.counter_state?.dec[change.node_id] ?? 0);
+        const dInc = (change.counter_delta?.inc ?? 0) - (ownEntry(prev?.counter_state?.inc, change.node_id) ?? 0);
+        const dDec = (change.counter_delta?.dec ?? 0) - (ownEntry(prev?.counter_state?.dec, change.node_id) ?? 0);
         if (dInc === 0 && dDec === 0) return [];
         // Totals only grow, so take the change back by adding its delta to
         // the other side.
@@ -1101,7 +1113,8 @@ export class CRDTStore {
         const leaves = Object.entries(before).filter(([k]) => k === path || k.startsWith(prefix));
         const setPath = (p: string, v: unknown) => next({ crdt_type: "document", value: { path: p, value: v } });
         if (change.tombstone) return leaves.map(([k, fs]) => setPath(k, fs.value));
-        if (before[path]) return [setPath(path, before[path].value)];
+        const known = ownEntry(before, path);
+        if (known) return [setPath(path, known.value)];
         return [
           next({ crdt_type: "document", tombstone: true, value: { path } }),
           ...leaves.map(([k, fs]) => setPath(k, fs.value)),
@@ -1156,7 +1169,7 @@ export class CRDTStore {
     for (const change of changes) {
       this.clock.update(change.hlc);
       // Run beforeMerge plugins.
-      const localFS = this.getDoc(change.table, change.pk)?.fields[change.field] ?? null;
+      const localFS = this.fieldOf(change.table, change.pk, change.field) ?? null;
       const mergeEvent: MergeEvent = {
         table: change.table,
         pk: change.pk,
@@ -1183,7 +1196,7 @@ export class CRDTStore {
       // Run afterMerge plugins. The merge installed a NEW document object,
       // so re-read from the store rather than from the pre-merge document.
       const resultFS =
-        this.getDoc(change.table, change.pk)?.fields[change.field] ?? null;
+        this.fieldOf(change.table, change.pk, change.field) ?? null;
       mergeEvent.result = resultFS ?? undefined;
       mergeEvent.winnerNodeId = resultFS?.node_id;
       this.plugins.dispatchAfterMerge(mergeEvent);
@@ -1461,14 +1474,7 @@ export class CRDTStore {
    * Useful for backups, debugging, or transferring state between stores.
    */
   exportState(): StateSnapshot {
-    const tables: Record<string, Record<string, DocumentState>> = {};
-    for (const [tableName, tableMap] of this.state) {
-      const docs: Record<string, DocumentState> = {};
-      for (const [pk, doc] of tableMap) {
-        docs[pk] = JSON.parse(JSON.stringify(doc));
-      }
-      tables[tableName] = docs;
-    }
+    const tables = Object.fromEntries([...this.state.keys()].map((table) => [table, this.exportTable(table)]));
     return {
       version: 1,
       nodeId: this.nodeID,
@@ -1480,6 +1486,7 @@ export class CRDTStore {
 
   /**
    * Import a state snapshot, replacing current state. Fires all listeners.
+   * A field without a clock (`hlc`) is left out.
    */
   importState(snapshot: StateSnapshot): void {
     // Every table about to be dropped must invalidate: a table the snapshot
@@ -1495,7 +1502,7 @@ export class CRDTStore {
     // Load tables from snapshot.
     for (const [tableName, docs] of Object.entries(snapshot.tables)) {
       for (const [pk, doc] of Object.entries(docs)) {
-        this.setDocument(tableName, pk, JSON.parse(JSON.stringify(doc)));
+        this.setDocument(tableName, pk, timedFields(JSON.parse(JSON.stringify(doc))));
       }
     }
 
@@ -1526,13 +1533,8 @@ export class CRDTStore {
    * Export a single table's state as a record of document states.
    */
   exportTable(table: string): Record<string, DocumentState> {
-    const tableMap = this.state.get(table);
-    if (!tableMap) return {};
-    const result: Record<string, DocumentState> = {};
-    for (const [pk, doc] of tableMap) {
-      result[pk] = JSON.parse(JSON.stringify(doc));
-    }
-    return result;
+    return Object.fromEntries([...(this.state.get(table) ?? [])].map(
+      ([pk, doc]): [string, DocumentState] => [pk, JSON.parse(JSON.stringify(doc))]));
   }
 
   // --- Internals ---
@@ -1554,27 +1556,28 @@ export class CRDTStore {
     for (const [table, docs] of loadedState) {
       for (const [pk, stored] of docs) {
         normalizeHLCKeys(stored);
-        const doc = this.plugins.dispatchAfterHydrate(table, pk, stored);
+        // Only a plugin can read what it stored, so look at fields after it.
+        const doc = timedFields(this.plugins.dispatchAfterHydrate(table, pk, stored));
         for (const fs of Object.values(doc.fields)) this.clock.advanceTo(fs.hlc);
         if (doc.tombstone_hlc) this.clock.advanceTo(doc.tombstone_hlc);
         const current = this.getDoc(table, pk);
         if (!current) { this.setDocument(table, pk, doc); continue; }
-        const fields = { ...doc.fields };
+        const fields = new Map(Object.entries(doc.fields));
         for (const [field, state] of Object.entries(current.fields)) {
-          const known = fields[field];
+          const known = fields.get(field);
           // Paths deleted before loading, of a field that is no document. A
           // document that a server emptied and sent before loading looks the
           // same; the next pull of the record brings it back.
           if (known && known.type !== state.type && onlyPathDeletes(state)) continue;
-          fields[field] = mergeFieldState(known ?? null, {
+          fields.set(field, mergeFieldState(known ?? null, {
             table, pk, field, crdt_type: state.type, hlc: state.hlc,
             node_id: state.node_id, state,
-          });
+          }));
         }
         const oldHLC = doc.tombstone_hlc;
         const newHLC = current.tombstone_hlc;
         this.setDocument(table, pk, {
-          ...doc, fields, tombstone: doc.tombstone || current.tombstone,
+          ...doc, fields: Object.fromEntries(fields), tombstone: doc.tombstone || current.tombstone,
           tombstone_hlc: !oldHLC || (newHLC && hlcAfter(newHLC, oldHLC)) ? newHLC : oldHLC,
         });
       }
@@ -1742,7 +1745,7 @@ export class CRDTStore {
     pk: string,
     field: string
   ): FieldState | null {
-    return this.getDoc(table, pk)?.fields[field] ?? null;
+    return this.fieldOf(table, pk, field) ?? null;
   }
 
   /** This node's current cumulative counter totals for a field. */
@@ -1751,10 +1754,10 @@ export class CRDTStore {
     pk: string,
     field: string
   ): { inc: number; dec: number } {
-    const cs = this.getDoc(table, pk)?.fields[field]?.counter_state;
+    const cs = this.fieldOf(table, pk, field)?.counter_state;
     return {
-      inc: cs?.inc[this.nodeID] ?? 0,
-      dec: cs?.dec[this.nodeID] ?? 0,
+      inc: ownEntry(cs?.inc, this.nodeID) ?? 0,
+      dec: ownEntry(cs?.dec, this.nodeID) ?? 0,
     };
   }
 
@@ -1778,7 +1781,7 @@ export class CRDTStore {
     // A list op that Go refuses must not leave an empty list behind either.
     if (change.crdt_type === "list" && !change.state && !listOpNodes(change)) return;
 
-    const existing = doc.fields[change.field] ?? null;
+    const existing = ownEntry(doc.fields, change.field) ?? null;
     this.setDocument(
       change.table,
       change.pk,
@@ -1788,6 +1791,10 @@ export class CRDTStore {
 
   private getDoc(table: string, pk: string): DocumentState | undefined {
     return this.state.get(table)?.get(pk);
+  }
+
+  private fieldOf(table: string, pk: string, field: string): FieldState | undefined {
+    return ownEntry(this.getDoc(table, pk)?.fields, field);
   }
 
   /** Current document, or a fresh empty one. Never inserts into state. */
@@ -1832,45 +1839,7 @@ export class CRDTStore {
    * Includes _table and _pk metadata fields.
    */
   private resolveDocument(doc: DocumentState): Record<string, unknown> {
-    const result: Record<string, unknown> = {
-      _table: doc.table,
-      _pk: doc.pk,
-    };
-
-    for (const [field, state] of Object.entries(doc.fields)) {
-      switch (state.type) {
-        case "lww":
-          result[field] = state.value;
-          break;
-        case "counter":
-          result[field] = state.counter_state
-            ? counterValue(state.counter_state)
-            : 0;
-          break;
-        case "set":
-          result[field] = state.set_state
-            ? setElements(state.set_state)
-            : [];
-          break;
-        case "list":
-          result[field] = state.list_state
-            ? listElements(state.list_state)
-            : [];
-          break;
-        case "document":
-          result[field] = state.doc_state
-            ? documentResolve(state.doc_state)
-            : {};
-          break;
-        case "text":
-          result[field] = state.text_state ? textValue(state.text_state) : "";
-          break;
-        default:
-          result[field] = state.value;
-      }
-    }
-
-    return result;
+    return { _table: doc.table, _pk: doc.pk, ...resolveFields(doc.fields) };
   }
 
   private notifyListenersNow(table: string, pk: string): void {

@@ -6,6 +6,16 @@
  * sharing is what makes identity-keyed snapshot caching correct.
  */
 
+/**
+ * The record's own entry for a key. Peers pick the names of fields, nodes and
+ * document paths, and `rec[key]` also finds what every object inherits, such
+ * as "constructor". Build such records with `Object.fromEntries` or a computed
+ * key: `rec[key] = value` loses an entry named "__proto__".
+ */
+export function ownEntry<T>(rec: Record<string, T> | undefined, key: string): T | undefined {
+  return rec && Object.prototype.hasOwnProperty.call(rec, key) ? rec[key] : undefined;
+}
+
 /** Record with one key replaced. The other values are shared by reference. */
 export function withEntry<T>(
   rec: Record<string, T>,

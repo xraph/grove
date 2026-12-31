@@ -20,7 +20,7 @@ import { compareUTF8 } from "./utf8.js";
 export { compareUTF8 } from "./utf8.js";
 import { HLC_ZERO, hlcAfter, hlcCompare, hlcIsZero, hlcString } from "./hlc.js";
 import { mergeText, newTextState, applyTextOpTo, textValue } from "./text.js";
-import { withEntry, withAppended, withFlags } from "./immutable.js";
+import { ownEntry, withEntry, withAppended, withFlags } from "./immutable.js";
 
 // --- LWW Register ---
 
@@ -66,29 +66,16 @@ export function mergeCounter(
   if (local == null) return remote!;
   if (remote == null) return local;
 
-  const merged = newPNCounterState();
+  return { inc: maxPerNode(local.inc, remote.inc), dec: maxPerNode(local.dec, remote.dec) };
+}
 
-  // Merge increments: take max per node.
-  for (const [node, v] of Object.entries(local.inc)) {
-    merged.inc[node] = v;
+function maxPerNode(a: Record<string, number>, b: Record<string, number>): Record<string, number> {
+  const max = new Map(Object.entries(a));
+  for (const [node, v] of Object.entries(b)) {
+    const known = max.get(node);
+    if (known === undefined || v > known) max.set(node, v);
   }
-  for (const [node, v] of Object.entries(remote.inc)) {
-    if (!(node in merged.inc) || v > merged.inc[node]) {
-      merged.inc[node] = v;
-    }
-  }
-
-  // Merge decrements: take max per node.
-  for (const [node, v] of Object.entries(local.dec)) {
-    merged.dec[node] = v;
-  }
-  for (const [node, v] of Object.entries(remote.dec)) {
-    if (!(node in merged.dec) || v > merged.dec[node]) {
-      merged.dec[node] = v;
-    }
-  }
-
-  return merged;
+  return Object.fromEntries(max);
 }
 
 /**
@@ -172,12 +159,8 @@ export function canonicalSetState(state: ORSetState): ORSetState {
     return state;
   }
 
-  const entries: Record<string, ORSetTag[]> = {};
-  for (const [key, tags] of Object.entries(state.entries)) {
-    const k = rekey.get(key) ?? key;
-    entries[k] = [...(entries[k] ?? []), ...tags];
-  }
-  for (const k of Object.keys(entries)) entries[k] = deduplicateTags(entries[k]);
+  const entries = unionTags(
+    Object.entries(state.entries).map(([key, tags]) => [rekey.get(key) ?? key, tags]));
   const removed: Record<string, boolean> = { ...state.removed };
   for (const [old, canon] of rekey) {
     for (const t of state.entries[old]) {
@@ -238,30 +221,18 @@ export function mergeSet(
   local = canonicalSetState(local);
   remote = canonicalSetState(remote);
 
-  const merged = newORSetState();
+  return {
+    entries: unionTags([...Object.entries(local.entries), ...Object.entries(remote.entries)]),
+    removed: Object.fromEntries(
+      [...Object.entries(local.removed), ...Object.entries(remote.removed)].filter(([, v]) => v)),
+  };
+}
 
-  // Union entries.
-  for (const [elem, tags] of Object.entries(local.entries)) {
-    merged.entries[elem] = [...(merged.entries[elem] ?? []), ...tags];
-  }
-  for (const [elem, tags] of Object.entries(remote.entries)) {
-    merged.entries[elem] = [...(merged.entries[elem] ?? []), ...tags];
-  }
-
-  // Deduplicate tags per element.
-  for (const elem of Object.keys(merged.entries)) {
-    merged.entries[elem] = deduplicateTags(merged.entries[elem]);
-  }
-
-  // Union removed.
-  for (const [key, v] of Object.entries(local.removed)) {
-    if (v) merged.removed[key] = true;
-  }
-  for (const [key, v] of Object.entries(remote.removed)) {
-    if (v) merged.removed[key] = true;
-  }
-
-  return merged;
+/** Every element with all the tags listed for it, each tag once. */
+function unionTags(lists: [string, ORSetTag[]][]): Record<string, ORSetTag[]> {
+  const byElem = new Map<string, ORSetTag[]>();
+  for (const [elem, tags] of lists) byElem.set(elem, [...(byElem.get(elem) ?? []), ...tags]);
+  return Object.fromEntries([...byElem].map(([elem, tags]) => [elem, deduplicateTags(tags)]));
 }
 
 /**
@@ -366,9 +337,9 @@ function mergeNode(existing: RGANode | undefined, incoming: RGANode): RGANode {
 
 /**
  * The nodes of a stored list, each with its key. Go never sends a null node,
- * a node with the zero id (the head's own, so nothing could delete it or
- * follow it) or a null nodes map, but older servers do. Mirrors Go
- * RGAListState.UnmarshalJSON.
+ * a node with no id or the zero one (the head's own, so nothing could delete
+ * it or follow it) or a null nodes map, but older servers do. A plugin may also
+ * store a node as something else. Mirrors Go RGAListState.UnmarshalJSON.
  */
 export function listEntries(state: RGAListState | undefined): [string, RGANode][] {
   return Object.entries(state?.nodes ?? {}).filter(([, node]) => isUsable(node));
@@ -381,7 +352,7 @@ export function listNode(state: RGAListState | undefined, key: string): RGANode 
 }
 
 function isUsable(node: RGANode | null | undefined): boolean {
-  return !!node && !hlcIsZero(node.id);
+  return !!node?.id && !hlcIsZero(node.id);
 }
 
 /**
@@ -500,14 +471,11 @@ export function newDocumentCRDTState(): DocumentCRDTState {
   return { fields: {} };
 }
 
-const hasOwn = (rec: object, key: string): boolean =>
-  Object.prototype.hasOwnProperty.call(rec, key);
-
 /** Whether a delete of one of the path's ancestors is newer than the clock. */
 function deletedAbove(deleted: Record<string, HLC>, path: string, clock: HLC): boolean {
   for (let i = path.lastIndexOf("."); i >= 0; i = i === 0 ? -1 : path.lastIndexOf(".", i - 1)) {
-    const parent = path.slice(0, i);
-    if (hasOwn(deleted, parent) && hlcAfter(deleted[parent], clock)) return true;
+    const at = ownEntry(deleted, path.slice(0, i));
+    if (at && hlcAfter(at, clock)) return true;
   }
   return false;
 }
@@ -541,8 +509,8 @@ function mergeDeletes(
 function discards(doc: DocumentCRDTState, path: string, field: FieldState): boolean {
   if (doc.reset_hlc && hlcAfter(doc.reset_hlc, field.hlc)) return true;
   if (!doc.deleted) return false;
-  return (hasOwn(doc.deleted, path) && hlcAfter(doc.deleted[path], field.hlc)) ||
-    deletedAbove(doc.deleted, path, field.hlc);
+  const at = ownEntry(doc.deleted, path);
+  return (at !== undefined && hlcAfter(at, field.hlc)) || deletedAbove(doc.deleted, path, field.hlc);
 }
 
 /**
@@ -616,34 +584,29 @@ export function mergeDocumentState(
  * Recursively resolves nested documents and lists.
  */
 export function documentResolve(state: DocumentCRDTState): Record<string, unknown> {
-  const result: Record<string, unknown> = {};
+  return resolveFields(state.fields);
+}
 
-  for (const [key, field] of Object.entries(state.fields)) {
-    switch (field.type) {
-      case "lww":
-        result[key] = field.value;
-        break;
-      case "counter":
-        result[key] = field.counter_state ? counterValue(field.counter_state) : 0;
-        break;
-      case "set":
-        result[key] = field.set_state ? setElements(field.set_state) : [];
-        break;
-      case "list":
-        result[key] = field.list_state ? listElements(field.list_state) : [];
-        break;
-      case "document":
-        result[key] = field.doc_state ? documentResolve(field.doc_state) : {};
-        break;
-      case "text":
-        result[key] = field.text_state ? textValue(field.text_state) : "";
-        break;
-      default:
-        result[key] = field.value;
-    }
+/** The visible value of each field, by field name. */
+export function resolveFields(fields: Record<string, FieldState>): Record<string, unknown> {
+  return Object.fromEntries(Object.entries(fields).map(([name, fs]) => [name, resolveField(fs)]));
+}
+
+function resolveField(field: FieldState): unknown {
+  switch (field.type) {
+    case "counter":
+      return field.counter_state ? counterValue(field.counter_state) : 0;
+    case "set":
+      return field.set_state ? setElements(field.set_state) : [];
+    case "list":
+      return field.list_state ? listElements(field.list_state) : [];
+    case "document":
+      return field.doc_state ? documentResolve(field.doc_state) : {};
+    case "text":
+      return field.text_state ? textValue(field.text_state) : "";
+    default:
+      return field.value;
   }
-
-  return result;
 }
 
 // --- Field-Level Merge ---
@@ -776,10 +739,10 @@ export function mergeFieldState(
       // merged max-per-node — idempotent under redelivery. Matches Go
       // ApplyChange; the store emits cumulative totals accordingly.
       if (change.counter_delta) {
-        const remoteCounter = newPNCounterState();
-        remoteCounter.inc[change.node_id] = change.counter_delta.inc;
-        remoteCounter.dec[change.node_id] = change.counter_delta.dec;
-        localCounter = mergeCounter(localCounter, remoteCounter);
+        localCounter = mergeCounter(localCounter, {
+          inc: { [change.node_id]: change.counter_delta.inc },
+          dec: { [change.node_id]: change.counter_delta.dec },
+        });
       }
       return {
         type: "counter",
