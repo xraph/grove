@@ -118,6 +118,31 @@ type FieldState struct {
 	TextState *TextState `json:"text_state,omitempty"`
 }
 
+// UnmarshalJSON implements json.Unmarshaler. Every state from a peer or from
+// the shadow table comes through here, so this is where a value that is nested
+// too deep is left behind.
+func (fs *FieldState) UnmarshalJSON(data []byte) error {
+	if err := json.Unmarshal(data, (*fieldWithoutMethods)(fs)); err != nil {
+		return err
+	}
+	fs.dropDeepValue()
+	return nil
+}
+
+type fieldWithoutMethods FieldState
+
+// dropDeepValue makes a value that is nested too deep null. In a field with a
+// state of its own the value is only a copy, so there it goes away.
+func (fs *FieldState) dropDeepValue() {
+	switch {
+	case !tooDeep(fs.Value):
+	case fs.Type == TypeLWW:
+		fs.Value = json.RawMessage("null")
+	default:
+		fs.Value = nil
+	}
+}
+
 // ChangeRecord represents a single field-level change for sync transport.
 type ChangeRecord struct {
 	Table     string          `json:"table"`

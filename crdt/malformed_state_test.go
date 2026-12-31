@@ -79,6 +79,12 @@ var malformedStates = []struct {
 	{"text with a copy under another key", "text", `"text_state":{"frags":{"A":[` + misplacedFrag(1, 0, "xyz") + `,` + misplacedFrag(1, 3, "def") + `],"` + misplacedKey + `":[` + misplacedFrag(1, 0, "abc") + `]}}`, `"abcdef"`},
 	{"text with copies under two other keys", "text", `"text_state":{"frags":{"B":[` + misplacedFrag(1, 0, "second") + `],"A":[` + misplacedFrag(1, 0, "first") + `]}}`, `"first"`},
 	{"text with two origins under one key", "text", `"text_state":{"frags":{"` + misplacedKey + `":[` + misplacedFrag(2, 0, "new") + `,` + misplacedFrag(1, 0, "old") + `]}}`, `"newold"`},
+	{"list with copies under two other keys, the later first", "list", `"list_state":{"nodes":{"B":` + misplacedNode(1, 0, `"second"`, "") + `,"A":` + misplacedNode(1, 0, `"first"`, "") + `}}`, `["first"]`},
+	// By bytes U+FFEE comes before the emoji. By UTF-16 units it comes after.
+	{"list with copies whose keys sort differently in UTF-16", "list", `"list_state":{"nodes":{"😀":` + misplacedNode(1, 0, `"emoji"`, "") + `,"\uffee":` + misplacedNode(1, 0, `"bmp"`, "") + `}}`, `["bmp"]`},
+	{"text with copies whose keys sort differently in UTF-16", "text", `"text_state":{"frags":{"😀":[` + misplacedFrag(1, 0, "emoji") + `],"\uffee":[` + misplacedFrag(1, 0, "bmp") + `]}}`, `"bmp"`},
+	{"text with its own and another origin under one key, and more elsewhere", "text", `"text_state":{"frags":{"` + misplacedKey + `":[` + misplacedFrag(1, 0, "abc") + `,` + misplacedFrag(2, 0, "x") + `],"z":[` + misplacedFrag(1, 3, "def") + `]}}`, `"xabcdef"`},
+	{"document with a field that does not say its type", "document", `"doc_state":{"fields":{"p":{"hlc":{"ts":"1","c":0,"node":"a"},"node_id":"a","value":7}}}`, `{"p":7}`},
 	{"document with a misplaced text", "document", nestedMalformed("text", `"text_state":{"frags":{"__proto__":[`+misplacedFrag(1, 0, "abc")+`]}}`), `{"p":"abc"}`},
 }
 
@@ -413,4 +419,13 @@ func TestMergeField_ReportsWhatCannotBeEncoded(t *testing.T) {
 	merged, err := NewMergeEngine().MergeField(set(`"a"`), set(`not json`))
 	require.EqualError(t, err, "crdt: merged set cannot be encoded as JSON")
 	assert.Nil(t, merged)
+}
+
+func TestMergeList_DoesNotShareNodesWithTheRemoteList(t *testing.T) {
+	remote := NewRGAListState()
+	require.NoError(t, remote.Insert("x", HLC{}, "a", applyHLC(1, "a")))
+	merged := MergeList(NewRGAListState(), remote)
+	merged.Delete(applyHLC(1, "a"))
+	assert.Empty(t, merged.Elements())
+	assert.Len(t, remote.Elements(), 1)
 }

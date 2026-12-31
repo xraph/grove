@@ -35,7 +35,8 @@ type RGAListState struct {
 // the shadow table comes through here, so this is where nodes that nothing
 // can use are left behind: a null, and a node with the zero id. That id is the
 // head's own, so nothing could delete the node or follow it, and older clients
-// hang on it. A missing nodes map reads as an empty one.
+// hang on it. A missing nodes map reads as an empty one, and a value nested too
+// deep as null, so that the nodes after it keep their place.
 //
 // A node under another key than its id's moves to that one, where edits look
 // for it. Older versions never come back from two nodes with one id, so those
@@ -53,6 +54,9 @@ func (l *RGAListState) UnmarshalJSON(data []byte) error {
 	*l = *NewRGAListState()
 	var misplaced []string
 	for key, node := range raw.Nodes {
+		if node != nil {
+			node.Value = shallowValue(node.Value)
+		}
 		switch {
 		case node == nil || node.ID.IsZero():
 		case key == rgaNodeKey(node.ID):
@@ -83,7 +87,7 @@ func rgaNodeKey(id HLC) string {
 // Insert adds a new element after the given parentID.
 // If parentID is zero, the element is prepended to the list.
 func (l *RGAListState) Insert(value any, parentID HLC, nodeID string, clock HLC) error {
-	raw, err := json.Marshal(value)
+	raw, err := marshalValue(value)
 	if err != nil {
 		return err
 	}

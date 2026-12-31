@@ -19,6 +19,7 @@ import type {
 import { compareUTF8 } from "./utf8.js";
 export { compareUTF8 } from "./utf8.js";
 import { HLC_ZERO, hlcAfter, hlcCompare, hlcIsZero, hlcString } from "./hlc.js";
+import { shallowValue, tooDeep, tooManyParts } from "./depth.js";
 import { mergeText, newTextState, applyTextOpTo, textValue, usableText } from "./text.js";
 import { ownEntry, withEntry, withAppended, withFlags } from "./immutable.js";
 
@@ -636,14 +637,20 @@ const FIELD_TYPES = new Set<unknown>(["lww", "counter", "set", "list", "document
  * should hold and does not. Go never sends a null or missing map, an element
  * without tags or whose key is not JSON, a null field, one of an unknown type,
  * documents nested too deep, or a list node or text fragment under another key
- * than its own id's, but older servers do. A null
- * in a list or a text stays, as listEntries and textEntries skip it. Mirrors
+ * than its own id's, but older servers do. It sends a value nested too deep as
+ * null, and leaves out a set element like that and a path with too many parts.
+ * A null in a list or a text stays, as listEntries and textEntries skip it. Mirrors
  * Go's UnmarshalJSON of these states. Returns the field itself when it is
  * usable.
  */
 export function usableState(fs: FieldState, depth = 1): FieldState {
   const { counter_state: counter, set_state: set, list_state: list, text_state: text, doc_state: doc } = fs;
   let usable = fs;
+  if (tooDeep(fs.value)) {
+    // With a state of its own, the field's value is only a copy.
+    const { value: _, ...rest } = fs;
+    usable = fs.type === "lww" ? { ...rest, value: null } : rest;
+  }
   if (list) {
     const list_state = usableList(list);
     if (list_state !== list) usable = { ...usable, list_state };
@@ -655,15 +662,15 @@ export function usableState(fs: FieldState, depth = 1): FieldState {
   if (counter && !(counter.inc && counter.dec)) {
     usable = { ...usable, counter_state: { inc: counter.inc ?? {}, dec: counter.dec ?? {} } };
   }
-  const isEntry = ([key, tags]: [string, ORSetTag[]]): boolean => tags?.length > 0 && isJSON(key);
+  const isEntry = ([key, tags]: [string, ORSetTag[]]): boolean => tags?.length > 0 && isElement(key);
   if (set && !(set.entries && set.removed && Object.entries(set.entries).every(isEntry))) {
     const entries = Object.entries(set.entries ?? {}).filter(isEntry);
     usable = { ...usable, set_state: { entries: Object.fromEntries(entries), removed: set.removed ?? {} } };
   }
   if (doc) {
     const known = Object.entries(doc.fields ?? {});
-    const isField = ([, f]: [string, FieldState]): boolean =>
-      f && FIELD_TYPES.has(f.type) && !(f.doc_state && depth === MAX_DOCUMENT_DEPTH);
+    const isField = ([path, f]: [string, FieldState]): boolean =>
+      f && !tooManyParts(path) && FIELD_TYPES.has(f.type) && !(f.doc_state && depth === MAX_DOCUMENT_DEPTH);
     const fields = known.filter(isField).map(([path, f]): [string, FieldState] => [path, usableState(f, depth + 1)]);
     if (!doc.fields || fields.length < known.length || fields.some(([, f], i) => f !== known[i][1])) {
       usable = { ...usable, doc_state: { ...doc, fields: Object.fromEntries(fields) } };
@@ -672,22 +679,27 @@ export function usableState(fs: FieldState, depth = 1): FieldState {
   return usable;
 }
 
-function isJSON(key: string): boolean {
+/** Whether a set key holds a value: it is JSON, and not nested too deep. */
+function isElement(key: string): boolean {
   try {
-    JSON.parse(key);
-    return true;
+    return !tooDeep(JSON.parse(key));
   } catch {
     return false;
   }
 }
 
 /**
- * The list with every node under the key of its own id, where edits look for
- * it. Nodes with one id merge as two copies of it do. The first versions of
+ * The list without values nested too deep, and with every node under the key
+ * of its own id, where edits look for it. Nodes with one id merge as two copies of it do. The first versions of
  * this package also stored nodes under another form of the key. Returns the
  * state itself when nothing has to move, and leaves alone what is no node.
  */
 function usableList(list: RGAListState): RGAListState {
+  const deep = listEntries(list).filter(([, node]) => tooDeep(node.value));
+  if (deep.length > 0) {
+    const shallow = deep.map(([key, node]): [string, RGANode] => [key, { ...node, value: null }]);
+    list = { nodes: Object.fromEntries([...Object.entries(list.nodes), ...shallow]) };
+  }
   const misplaced = listEntries(list).filter(([key, node]) => key !== hlcKey(node.id));
   if (misplaced.length === 0) return list;
   const nodes = new Map(Object.entries(list.nodes));
@@ -798,7 +810,7 @@ export function mergeFieldState(
         ? { value: local.value, hlc: local.hlc, nodeID: local.node_id }
         : null;
       const remoteLWW: LWWValue = {
-        value: change.value,
+        value: shallowValue(change.value),
         hlc: change.hlc,
         nodeID: change.node_id,
       };

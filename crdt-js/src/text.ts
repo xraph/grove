@@ -20,6 +20,7 @@ import type {
   AttrState,
 } from "./types.js";
 import { hlcAfter, hlcString, hlcTsString } from "./hlc.js";
+import { shallowValue, tooDeep } from "./depth.js";
 import { compareUTF8 } from "./utf8.js";
 
 const ZERO_HLC: HLC = { ts: 0, c: 0, node: "" };
@@ -60,6 +61,7 @@ export function textEntries(state: TextState): [string, TextFragment[]][] {
  * no fragment. Mirrors Go TextState.UnmarshalJSON.
  */
 export function usableText(state: TextState): TextState {
+  state = withShallowAttrs(state);
   const isOwn = (key: string, f: TextFragment | null): boolean => !f?.origin || hlcString(f.origin) === key;
   const known = Object.entries(state.frags ?? {}).filter(([, frags]) => Array.isArray(frags));
   if (known.every(([key, frags]) => frags.every((f) => isOwn(key, f)))) return state;
@@ -81,6 +83,19 @@ export function usableText(state: TextState): TextState {
     own.set(origin, mergeOriginFrags(own.get(origin)?.filter((f) => f !== null), frags));
   }
   return { frags: Object.fromEntries(own) };
+}
+
+/** The text with every attribute that is nested too deep cleared. */
+function withShallowAttrs(state: TextState): TextState {
+  const isDeep = (f: TextFragment | null): boolean => Object.values(f?.attrs ?? {}).some((a) => tooDeep(a?.value));
+  const deep = Object.entries(state.frags ?? {}).filter(([, frags]) => Array.isArray(frags) && frags.some(isDeep));
+  if (deep.length === 0) return state;
+  const shallow = (f: TextFragment): TextFragment => isDeep(f)
+    ? { ...f, attrs: Object.fromEntries(Object.entries(f.attrs!).map(([name, a]) => [name, { ...a, value: shallowValue(a.value) }])) }
+    : f;
+  return {
+    frags: Object.fromEntries([...Object.entries(state.frags), ...deep.map(([key, frags]) => [key, frags.map(shallow)] as const)]),
+  };
 }
 
 /** The fragments under one key, for an edit in place. */

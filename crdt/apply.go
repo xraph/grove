@@ -43,6 +43,9 @@ func ApplyChange(engine *MergeEngine, local *FieldState, c *ChangeRecord) (*Fiel
 	if !ValidCRDTType(string(c.CRDTType)) {
 		return nil, fmt.Errorf("crdt: apply unknown type: %s", c.CRDTType)
 	}
+	if err := c.checkDepth(); err != nil {
+		return nil, err
+	}
 	if local != nil && local.Type != c.CRDTType {
 		return nil, fmt.Errorf("crdt: cannot apply %s change onto %s field", c.CRDTType, local.Type)
 	}

@@ -355,6 +355,7 @@ func (s *Syncer) applyRemoteChange(ctx context.Context, batch *cursorBatch, chan
 	if change.unknownType() {
 		return nil // An older server can hold one. It must not stop the sync.
 	}
+	change.Value = shallowValue(change.Value) // As this version would send it.
 
 	// Read existing local state for this field.
 	localState, err := s.metadata.ReadState(ctx, change.Table, change.PK)

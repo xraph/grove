@@ -109,7 +109,7 @@ func (p *Plugin) writeFieldStates(ctx context.Context, table, pk string, fields 
 		var fs *FieldState
 		switch crdtType {
 		case TypeLWW:
-			raw, err := json.Marshal(value)
+			raw, err := marshalValue(value)
 			if err != nil {
 				return fmt.Errorf("crdt: marshal %s: %w", fieldName, err)
 			}

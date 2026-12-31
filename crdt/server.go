@@ -473,12 +473,15 @@ func (c *SyncController) HandlePush(ctx context.Context, req *PushRequest) (*Pus
 }
 
 // checkChange reports why a pushed change can never be merged, or nil: its type
-// is unknown, or it is a malformed list op. Full states of a known type pass: an
+// is unknown, it nests too deep, or it is a malformed list op. Full states of a known type pass: an
 // older server may have stored a bad node, and refusing the state would stop a
 // peer from syncing the rest of the list.
 func checkChange(c *ChangeRecord) error {
 	if c.unknownType() {
 		return fmt.Errorf("crdt: apply unknown type: %s", c.CRDTType)
+	}
+	if err := c.checkDepth(); err != nil {
+		return err
 	}
 	if c.CRDTType != TypeList || c.State != nil || c.Tombstone {
 		return nil
@@ -805,6 +808,10 @@ func (c *SyncController) HandlePresenceUpdate(ctx context.Context, update *Prese
 		}
 	}
 
+	if tooDeep(update.Data) {
+		return nil, errTooDeep // It would keep the topic from being sent to anyone.
+	}
+
 	// A null data payload means the client is leaving.
 	if update.Data == nil || string(update.Data) == "null" {
 		event := c.presence.Remove(update.Topic, update.NodeID)
@@ -1009,8 +1016,7 @@ func (c *SyncController) httpHandlePull(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(resp) //nolint:errcheck // HTTP response write
+	writeResponse(w, resp)
 }
 
 func (c *SyncController) httpHandlePush(w http.ResponseWriter, r *http.Request) {
@@ -1026,8 +1032,7 @@ func (c *SyncController) httpHandlePush(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(resp) //nolint:errcheck // HTTP response write
+	writeResponse(w, resp)
 }
 
 func (c *SyncController) httpHandlePresenceUpdate(w http.ResponseWriter, r *http.Request) {
@@ -1043,8 +1048,7 @@ func (c *SyncController) httpHandlePresenceUpdate(w http.ResponseWriter, r *http
 		return
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(event) //nolint:errcheck // HTTP response write
+	writeResponse(w, event)
 }
 
 func (c *SyncController) httpHandleGetPresence(w http.ResponseWriter, r *http.Request) {
@@ -1060,8 +1064,19 @@ func (c *SyncController) httpHandleGetPresence(w http.ResponseWriter, r *http.Re
 		return
 	}
 
+	writeResponse(w, snapshot)
+}
+
+// writeResponse answers with v, or with a 500 when it cannot be encoded. An
+// empty 200 would look like a success.
+func writeResponse(w http.ResponseWriter, v any) {
+	body, err := json.Marshal(v)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, fmt.Sprintf("crdt: encode response: %v", err))
+		return
+	}
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(snapshot) //nolint:errcheck // HTTP response write
+	_, _ = w.Write(append(body, '\n')) //nolint:errcheck // HTTP response write
 }
 
 func writeError(w http.ResponseWriter, status int, msg string) {

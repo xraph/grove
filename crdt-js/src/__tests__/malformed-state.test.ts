@@ -25,10 +25,13 @@ const newStore = (storage?: StorageAdapter): CRDTStore =>
 const record = (state: FieldState): DocumentState => ({ table: "t", pk: "1", tombstone: false, fields: { f: state } });
 
 describe.each(cases.map((c): [string, typeof c] => [c.name, c]))("a damaged state: %s", (name, c) => {
+  // Go writes a missing type as an empty one. Both read the same.
+  const stored: FieldState = name.endsWith("does not say its type")
+    ? JSON.parse(JSON.stringify(c.stored).replace('"type":"",', "")) : c.stored;
   const check = (store: CRDTStore, merged = false): void => {
     expect(store.getDocument("t", "1")).toEqual({ _table: "t", _pk: "1", f: c.value });
     // Merging gives a nested field without a state an empty one, as in Go.
-    if (!(merged && name.endsWith("without a state"))) expect(store.exportTable("t")["1"].fields.f).toEqual(c.stored);
+    if (!(merged && name.endsWith("without a state"))) expect(store.exportTable("t")["1"].fields.f).toEqual(stored);
 
     // It takes edits like any other, and clears up like any other.
     if (c.change.crdt_type === "set") {
@@ -89,8 +92,8 @@ describe.each(cases.map((c): [string, typeof c] => [c.name, c]))("a damaged stat
   });
 
   it("is repaired to what the server sends once it is upgraded", () => {
-    expect(usableState(copy(c.change.state!))).toEqual(c.stored);
-    const whole = copy(c.stored);
+    expect(usableState(copy(c.change.state!))).toEqual(stored);
+    const whole = copy(stored);
     expect(usableState(whole)).toBe(whole);
   });
 });

@@ -319,7 +319,7 @@ Await `store.ready` before making local edits against persisted data. Incoming s
 
 ### Rejected changes
 
-The server can refuse a push outright, because a `BeforeInboundChange` hook said no, the push failed validation, or it holds a malformed list change. It answers 422 and merges nothing from it, except that a server with a merge plugin may already have merged the changes before a malformed list change. Sending the same batch again would only get the same answer and hold up everything queued behind it, so the engine doesn't. It pushes that batch again one change at a time, keeps every change the server accepts, and drops the ones it refuses on their own. Subscribe to find out which:
+The server can refuse a push outright, because a `BeforeInboundChange` hook said no, the push failed validation, or it holds a malformed list change or a value nested more than 500 levels deep. It answers 422 and merges nothing from it, except that a server with a merge plugin may already have merged the changes before the bad one. Sending the same batch again would only get the same answer and hold up everything queued behind it, so the engine doesn't. It pushes that batch again one change at a time, keeps every change the server accepts, and drops the ones it refuses on their own. Subscribe to find out which:
 
 ```typescript
 const unsubscribe = engine.onPushRejected((rejections) => {

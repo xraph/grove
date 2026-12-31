@@ -29,7 +29,7 @@ func MergeLWW(local, remote *LWWRegister) *LWWRegister {
 
 // NewLWWRegister creates a new LWW register with the given value and clock.
 func NewLWWRegister(value any, clock HLC, nodeID string) (*LWWRegister, error) {
-	raw, err := json.Marshal(value)
+	raw, err := marshalValue(value)
 	if err != nil {
 		return nil, err
 	}

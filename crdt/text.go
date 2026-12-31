@@ -83,7 +83,8 @@ type TextState struct {
 // UnmarshalJSON implements json.Unmarshaler. Every state from a peer or from
 // the shadow table comes through here, so this is where a null fragment is
 // left behind, and an origin with no fragments at all. Neither says anything,
-// and older clients fail on them. A missing frags map reads as an empty one.
+// and older clients fail on them. A missing frags map reads as an empty one, and
+// an attribute nested too deep as a cleared one.
 //
 // A fragment under another key than its origin's moves to that one, where
 // edits look for it, and merges with what is there as another device's would.
@@ -102,6 +103,12 @@ func (t *TextState) UnmarshalJSON(data []byte) error {
 	var misplaced []string
 	for key, frags := range raw.Frags {
 		frags = withoutNulls(frags)
+		for _, f := range frags {
+			for name, attr := range f.Attrs {
+				attr.Value = shallowValue(attr.Value)
+				f.Attrs[name] = attr
+			}
+		}
 		isOwn := func(f *TextFragment) bool { return textOriginKey(f.Origin) == key }
 		if slices.ContainsFunc(frags, func(f *TextFragment) bool { return !isOwn(f) }) {
 			misplaced = append(misplaced, key)

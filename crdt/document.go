@@ -35,9 +35,9 @@ const maxDocumentDepth = 32
 
 // UnmarshalJSON implements json.Unmarshaler. Every state from a peer or from
 // the shadow table comes through here, so this is where a field that older
-// clients fail on is left behind: a null, one of an unknown type, and a
-// document nested more than maxDocumentDepth deep. A missing fields map reads
-// as an empty one.
+// clients fail on is left behind: a null, one of an unknown type, one whose
+// path has more than maxPathParts parts, and a document nested more than
+// maxDocumentDepth deep. A missing fields map reads as an empty one.
 func (d *DocumentCRDTState) UnmarshalJSON(data []byte) error {
 	if string(data) == "null" {
 		return nil
@@ -59,7 +59,7 @@ type rawDocument struct {
 }
 
 type rawField struct {
-	FieldState
+	fieldWithoutMethods
 	DocState *rawDocument `json:"doc_state"`
 }
 
@@ -69,16 +69,18 @@ func (r *rawDocument) state(depth int) *DocumentCRDTState {
 	d := DocumentCRDTState(r.documentWithoutMethods)
 	d.Fields = make(map[string]*FieldState, len(r.Fields))
 	for path, raw := range r.Fields {
-		if raw == nil || raw.Type != "" && !ValidCRDTType(string(raw.Type)) {
+		if raw == nil || raw.Type != "" && !ValidCRDTType(string(raw.Type)) || pathTooLong(path) {
 			continue
 		}
+		fs := (*FieldState)(&raw.fieldWithoutMethods)
+		fs.dropDeepValue()
 		if raw.DocState != nil {
 			if depth == maxDocumentDepth {
 				continue
 			}
-			raw.FieldState.DocState = raw.DocState.state(depth + 1)
+			fs.DocState = raw.DocState.state(depth + 1)
 		}
-		d.Fields[path] = &raw.FieldState
+		d.Fields[path] = fs
 	}
 	return &d
 }
@@ -92,7 +94,10 @@ func NewDocumentCRDTState() *DocumentCRDTState {
 
 // SetField sets a field at the given path with LWW semantics.
 func (d *DocumentCRDTState) SetField(path string, value any, clock HLC, nodeID string) error {
-	raw, err := json.Marshal(value)
+	if pathTooLong(path) {
+		return errPathTooLong
+	}
+	raw, err := marshalValue(value)
 	if err != nil {
 		return err
 	}

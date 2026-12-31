@@ -14,7 +14,7 @@ void main() {
     readFixture('../crdt/testdata/malformed_state_golden.json'),
   ) as List<Object?>).cast<Map<String, Object?>>();
 
-  test('has fixtures', () => expect(cases, hasLength(36)));
+  test('has fixtures', () => expect(cases, hasLength(41)));
 
   for (final c in cases) {
     test(c['name']! as String, () {

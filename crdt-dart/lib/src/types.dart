@@ -114,6 +114,24 @@ enum TextOpType {
 JsonValue? _present(Map<String, Object?> m, String k) =>
     m.containsKey(k) ? JsonValue(m[k]) : null;
 
+/// How many arrays and objects a value can nest in one another. Go refuses
+/// more, since it can store such a value but not send it, and older servers send
+/// what they can. Mirrors Go `maxValueDepth`.
+const _maxValueDepth = 500;
+
+/// How many parts a document path can have. Mirrors Go `maxPathParts`.
+const _maxPathParts = 100;
+
+bool _tooDeep(Object? v, [int levels = _maxValueDepth]) => switch (v) {
+  final List<Object?> l => levels == 0 || l.any((e) => _tooDeep(e, levels - 1)),
+  final Map<Object?, Object?> m =>
+    levels == 0 || m.values.any((e) => _tooDeep(e, levels - 1)),
+  _ => false,
+};
+
+/// The value, or null when it is nested too deep.
+JsonValue _shallow(Object? v) => JsonValue(_tooDeep(v) ? null : v);
+
 /// A node's cumulative counter totals. Mirrors Go `crdt.CounterDelta`.
 @immutable
 final class CounterDelta {
@@ -336,7 +354,7 @@ final class AttrState {
   static AttrState fromJson(Object? j) {
     final m = wireObj(j);
     return AttrState(
-      JsonValue(m['value']),
+      _shallow(m['value']),
       HLC.fromJson(m['hlc']),
       wireStr(m, 'node_id'),
     );
@@ -588,12 +606,13 @@ final class OrSetState {
   /// Decodes the Go wire form.
   ///
   /// Leaves out an element without tags, as Go does: it is not in the set. So
-  /// is one whose key is not JSON, which has no value to show.
+  /// is one whose key is not JSON, which has no value to show, or is nested too
+  /// deep.
   static OrSetState fromJson(Object? j) {
     final m = wireObj(j);
     return OrSetState(
       entries: wireMap(m['entries'], (v) => wireList(v, OrSetTag.fromJson))
-        ..removeWhere((key, tags) => tags.isEmpty || !_isJson(key)),
+        ..removeWhere((key, tags) => tags.isEmpty || !_isElement(key)),
       removed: wireMap(m['removed'], (v) {
         if (v is bool) return v;
         throw FormatException(
@@ -604,10 +623,10 @@ final class OrSetState {
   }
 }
 
-bool _isJson(String key) {
+/// Whether a set key holds a value: it is JSON, and not nested too deep.
+bool _isElement(String key) {
   try {
-    jsonDecode(key);
-    return true;
+    return !_tooDeep(jsonDecode(key));
   } on FormatException {
     return false;
   }
@@ -656,7 +675,7 @@ final class RgaNode {
       id: HLC.fromJson(m['id']),
       nodeId: wireStr(m, 'node_id'),
       parentId: HLC.fromJson(m['parent_id']),
-      value: JsonValue(m['value']),
+      value: _shallow(m['value']),
       tombstone: wireBool(m, 'tombstone'),
     );
   }
@@ -734,8 +753,8 @@ final class DocumentCrdtState {
 
   /// Decodes the Go wire form.
   ///
-  /// Leaves out a null field, one of an unknown type, and a document nested
-  /// more than [_maxDepth] deep, as Go does.
+  /// Leaves out a null field, one of an unknown type, one whose path has too
+  /// many parts, and a document nested more than [_maxDepth] deep, as Go does.
   static DocumentCrdtState fromJson(Object? j) => _fromJson(j, 1);
 
   /// How many documents can be nested in one another. Editing paths never
@@ -753,7 +772,9 @@ final class DocumentCrdtState {
   static DocumentCrdtState _fromJson(Object? j, int depth) => DocumentCrdtState(
     wireMap({
       for (final e in wireObj(wireObj(j)['fields']).entries)
-        if (_isField(e.value, depth)) e.key: e.value,
+        if (_isField(e.value, depth) &&
+            e.key.split('.').length <= _maxPathParts)
+          e.key: e.value,
     }, (f) => FieldState._fromJson(f, depth + 1)),
     wireObj(j)['reset_hlc'] == null
         ? null
@@ -846,11 +867,16 @@ final class FieldState {
 
   static FieldState _fromJson(Object? j, int depth) {
     final m = wireObj(j);
+    final type = CrdtType.fromWire(m['type']);
+    // With a state of its own, the field's value is only a copy.
+    final deep = _tooDeep(m['value']);
     return FieldState(
-      type: CrdtType.fromWire(m['type']),
+      type: type,
       hlc: HLC.fromJson(m['hlc']),
       nodeId: wireStr(m, 'node_id'),
-      value: _present(m, 'value'),
+      value: deep
+          ? (type == CrdtType.lww ? const JsonValue(null) : null)
+          : _present(m, 'value'),
       counterState: m['counter_state'] == null
           ? null
           : PnCounterState.fromJson(m['counter_state']),
@@ -870,13 +896,19 @@ final class FieldState {
   }
 }
 
-/// The changes a server sent, without any of a type this version does not know.
+/// The changes a server sent, without any of a type this version does not know,
+/// and with null for a register that is nested too deep.
 ///
 /// Servers up to v1.10.6 store such a change and send it on, and one must not
 /// stop the rest from arriving.
 List<ChangeRecord> wireChanges(Object? j) => [
   for (final c in wireList(j, wireObj))
-    if (CrdtType._isKnown(c['crdt_type'])) ChangeRecord.fromJson(c),
+    if (CrdtType._isKnown(c['crdt_type']))
+      ChangeRecord.fromJson(
+        c['crdt_type'] == 'lww' && _tooDeep(c['value'])
+            ? {...c, 'value': null}
+            : c,
+      ),
 ];
 
 /// One change on the wire. Mirrors Go `crdt.ChangeRecord`.

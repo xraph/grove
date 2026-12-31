@@ -836,7 +836,11 @@ func (h *WebSocketHandler) streamLoop(ctx context.Context) {
 }
 
 func (h *WebSocketHandler) sendResponse(requestID string, msgType WSMessageType, payload any) {
-	payloadBytes, _ := json.Marshal(payload) //nolint:errcheck // serialization of known types won't fail
+	payloadBytes, err := json.Marshal(payload)
+	if err != nil {
+		h.sendError(requestID, fmt.Sprintf("crdt: encode response: %v", err))
+		return
+	}
 	msg := WebSocketMessage{
 		Type:      msgType,
 		Payload:   payloadBytes,
